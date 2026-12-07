@@ -57,7 +57,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', '_execute-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', '_execute-batch']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -469,6 +469,20 @@ function formatControlStatus(st) {
     if (s.lastError) lines.push(`    last error ${s.lastErrorAt}: ${s.lastError.slice(0, 160)}`);
     if (j.error) lines.push(`    ${j.error}`);
   }
+  const sch = st.scheduler;
+  lines.push('', 'GPU scheduler');
+  if (!sch || sch.configured === false) lines.push('  not configured');
+  else {
+    const h = sch.history.at(-1);
+    if (h) lines.push(`  last tick ${new Date(h.t).toISOString()}: MemAvailable ${h.mem ?? '-'} GiB, disk free ${h.disk ?? '-'} GiB, GPU ${h.gpu ?? '-'}%, server ${h.healthy == null ? '-' : h.healthy ? 'healthy' : 'NOT healthy'}, slots busy ${h.slotsBusy ?? '-'}, deferred ${h.deferred ?? '-'}, proxy concurrency ${h.concurrency ?? '-'}`);
+    const hist = sch.history.filter((x) => x.mem != null);
+    if (hist.length > 1) lines.push(`  history (${hist.length} ticks): MemAvailable min ${Math.min(...hist.map((x) => x.mem))} GiB; GPU use ${hist.map((x) => x.gpu ?? '-').slice(-20).join(' ')}`);
+    for (const r of sch.running) lines.push(`  RUNNING ${r.id} ${r.name}/${r.step} (${r.mode}, ${r.priority}): ${r.progress ?? 'no progress line yet'}${r.fraction != null ? ` (${(r.fraction * 100).toFixed(1)}%)` : ''}; last progress ${r.lastProgressAt}; why: ${r.why}`);
+    for (const q of sch.queue) lines.push(`  queued ${q.id} ${q.name}/${q.step} (${q.mode}, ${q.priority}, needs ${q.needGiB} GiB): ${q.why}`);
+    for (const r of sch.recent.slice(0, 5)) lines.push(`  ${r.state} ${r.id} ${r.name}: ${r.why}`);
+    lines.push('  decisions:');
+    for (const d of sch.decisions.slice(-12)) lines.push(`    ${d.at} [${d.rule}] ${d.action}: ${d.reason}`);
+  }
   const gw = st.gpuWindow;
   lines.push('', 'GPU window');
   if (gw.configured === false) lines.push('  not configured');
@@ -540,6 +554,43 @@ async function gpuWindowCommand() {
   }
 }
 
+const GPU_JOB_USAGE = 'Usage: pworker gpu-job plan|submit (--workflow FILE.md | --kind KIND) [--param NAME=VALUE ...] [--priority C] [--name NAME] [--kinds DIR]\n' +
+  '       pworker gpu-job list | show ID | cancel ID | decisions';
+async function gpuJobCommand() {
+  const sub = args[1];
+  if (!sub || sub === 'help') { console.log(GPU_JOB_USAGE); return; }
+  await startProxy();
+  const c = client();
+  if (sub === 'plan' || sub === 'submit') {
+    const params = {};
+    args.forEach((a, i) => { if (a === '--param') { const [k, ...v] = String(args[i + 1] ?? '').split('='); params[k] = v.join('='); } });
+    const body = { ...(option('workflow') ? { workflow: path.resolve(option('workflow')) } : {}), ...(option('kind') ? { kind: option('kind') } : {}), params,
+      ...(option('priority') ? { priority: option('priority') } : {}), ...(option('name') ? { name: option('name') } : {}), ...(option('kinds') ? { kindsDir: path.resolve(option('kinds')) } : {}) };
+    if (!body.workflow && !body.kind) throw new Error(GPU_JOB_USAGE);
+    const r = await c.request(`/v1/control/gpu-jobs${sub === 'plan' ? '/plan' : ''}`, { body });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j?.error?.message ?? `status ${r.status}`);
+    if (sub === 'submit' || args.includes('--json')) { json(j); return; }
+    console.log(`Plan of ${j.name} (${j.priority}); measurements: ${typeof j.measured === 'string' ? j.measured : JSON.stringify(j.measured)}`);
+    j.steps.forEach((s, k) => {
+      console.log(`\n${k + 1}. ${s.name}${s.kind ? ` [${s.kind}]` : ''} - ${s.mode}${s.mode !== 'decision' ? `, needs ${s.needGiB} GiB${s.learnedPeaksGiB.length ? ` (learned peaks ${s.learnedPeaksGiB.join(', ')})` : ''}, stall after ${s.stallTimeoutMs / 1000} s, progress ${s.progress ?? 'any output'}${s.progressFile ? ` in ${s.progressFile}` : ''}` : ''}`);
+      if (s.command) console.log(`   cwd ${s.cwd}; launcher: ${s.launcher}\n   $ ${s.command}`);
+      for (const [k2, v] of Object.entries(s.inputs)) console.log(`   input ${k2}: ${v}`);
+      if (s.missingInputs.length) console.log(`   MISSING inputs: ${s.missingInputs.join('; ')}`);
+      for (const o of s.outputs) console.log(`   output: ${o}`);
+      for (const ch of s.checks) console.log(`   check: ${ch.type} ${ch.path}`);
+      console.log(`   rule now: ${s.rule}`);
+    });
+    return;
+  }
+  const getJ = async (p) => { const r = await c.request(p, { method: 'GET' }); const j = await r.json(); if (!r.ok) throw new Error(j?.error?.message ?? `status ${r.status}`); return j; };
+  if (sub === 'list') { json((await getJ('/v1/control/gpu-jobs')).data.map((j) => ({ id: j.id, name: j.name, state: j.state, step: j.steps[j.step]?.name ?? null, priority: j.priority, why: j.why }))); return; }
+  if (sub === 'decisions') { for (const d of (await getJ('/v1/control/scheduler')).decisions) console.log(`${d.at} [${d.rule}] ${d.action}: ${d.reason}`); return; }
+  if (sub === 'show' && args[2]) { json(await getJ(`/v1/control/gpu-jobs/${encodeURIComponent(args[2])}`)); return; }
+  if (sub === 'cancel' && args[2]) { const r = await c.request(`/v1/control/gpu-jobs/${encodeURIComponent(args[2])}/cancel`, { body: {} }); json(await r.json()); return; }
+  throw new Error(GPU_JOB_USAGE);
+}
+
 async function main() {
   if (command === 'help' || args.includes('--help') || args.includes('-h')) { process.stdout.write(HELP); return; }
   ensureUserHome();
@@ -555,6 +606,7 @@ async function main() {
   if (command === 'status' && !args[1]) return controlStatus();
   if (command === 'job') return jobCommand();
   if (command === 'gpu-window') return gpuWindowCommand();
+  if (command === 'gpu-job') return gpuJobCommand();
   if (command === '--status' || command === 'status') {
     const store = jobStore(home);
     const found = args[1] ? publicJob(store.view(args[1])) : store.list().map(publicJob);
