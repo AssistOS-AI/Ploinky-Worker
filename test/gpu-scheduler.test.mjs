@@ -15,10 +15,9 @@ const tmp = (name) => fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), `pw
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A scheduler over simulated measurements: `m` is what the next tick senses; `clock.t` is the time. */
-function rig({ config = {}, holders = [] } = {}) {
-  const home = tmp('sched');
+function rig({ config = {}, holders = [], home = tmp('sched'), maxConcurrent = 16 } = {}) {
   const control = createControl({ home });
-  const limiter = new Limiter({ maxConcurrent: 16 });
+  const limiter = new Limiter({ maxConcurrent });
   const commands = [];
   const clock = { t: Date.parse('2026-12-07T12:00:00Z') };
   const win = { isOpen: false, opened: [], current: null,
@@ -37,7 +36,7 @@ function rig({ config = {}, holders = [] } = {}) {
     rules: () => s.decisions().map((d) => d.rule),
     async ticks(n = 1, stepMs = 15_000) { for (let i = 0; i < n; i++) { clock.t += stepMs; await s.tick(); } },
     async waitState(id, states, ms = 8000) { const t0 = Date.now(); while (!states.includes(s.get(id).state)) { if (Date.now() - t0 > ms) throw new Error(`job ${id} stays ${s.get(id).state}`); await sleep(30); clock.t += 1000; await s.tick(); } },
-    close: () => { s.stop(); fs.rmSync(home, { recursive: true, force: true }); } };
+    close: ({ keep = false } = {}) => { s.stop(); if (!keep) fs.rmSync(home, { recursive: true, force: true }); } };
 }
 
 test('rules: the decision expression reads numbers only and refuses anything else', () => {
@@ -142,30 +141,158 @@ test('qwen.health: a failing health check restarts the server through its script
   } finally { r.close(); }
 });
 
-test('concurrency: lowered when generation is slow or memory low, raised when requests queue and all is fine, with a cooldown', async () => {
+// A server whose output follows `curve(level)` (aggregate tokens/s): every tick each of the `level` busy slots generates for the
+// whole tick, so the counters move by curve(level) x 15 tokens and level x 15 generation seconds. Requests queue in the proxy.
+function simulate(r, curve, { priority = 2, extra = 40 } = {}) {
+  Object.assign(r.m.metrics, { tokensPredictedTotal: 0, tokensPredictedSecondsTotal: 0, predictedTokensPerSecond: 0 });
+  const release = [];
+  const jobs = Array.from({ length: r.limiter.maxConcurrent + extra }, () => r.limiter.schedule(() => new Promise((ok) => release.push(ok)), null, priority).catch(() => {}));
+  return {
+    release, jobs, curve,
+    async ticks(n) {
+      for (let i = 0; i < n; i++) {
+        const level = r.limiter.maxConcurrent;
+        r.m.slots = { ...r.m.slots, busy: level };
+        r.m.metrics.tokensPredictedSecondsTotal += level * 15; r.m.metrics.tokensPredictedTotal += this.curve(level) * 15;
+        await r.ticks(1);
+      }
+    },
+    async end() { while (release.length) { release.shift()(); await sleep(0); } },
+  };
+}
+const peakAt10 = (L) => (L <= 10 ? 20 * L : 200 - 15 * (L - 10)); // rises to 200 tokens/s at level 10, then falls
+const capRules = (r) => r.s.decisions().filter((d) => d.rule.startsWith('concurrency') || d.rule.startsWith('capacity'));
+
+test('concurrency: learns the best level of a rising-then-falling curve, from above and from below, and stays there', async () => {
+  for (const start of [16, 4]) {
+    const r = rig({ maxConcurrent: start, config: { concurrency: { probeEveryMinutes: 1e6 } } });
+    const sim = simulate(r, peakAt10);
+    try {
+      await sim.ticks(400);
+      assert.equal(r.limiter.maxConcurrent, 10, `from ${start}: ${capRules(r).map((d) => d.action).join(', ')}`);
+      const cap = r.s.status().capacity;
+      assert.equal(cap.modes.alone.best.level, 10);
+      assert.equal(cap.modes.alone.best.agg, 200);
+      // no oscillation: once learned, nothing moves
+      const before = capRules(r).length;
+      await sim.ticks(300);
+      assert.equal(capRules(r).length, before, capRules(r).slice(before).map((d) => d.action).join(', '));
+      assert.equal(r.limiter.maxConcurrent, 10);
+      assert.ok(capRules(r).every((d) => /aggregate [\d.]+ tokens\/s/.test(d.reason) || /trial/.test(d.reason)), 'every decision names its numbers');
+      await sim.end();
+    } finally { r.close(); }
+  }
+});
+
+test('concurrency: a periodic probe one level up goes back when the level above is not better', async () => {
+  const r = rig({ maxConcurrent: 10, config: { concurrency: { probeEveryMinutes: 20 } } });
+  const sim = simulate(r, peakAt10);
+  try {
+    await sim.ticks(700);
+    const acts = capRules(r).map((d) => d.action);
+    assert.ok(acts.includes('trial 10 -> 11'), acts.join(', '));
+    assert.ok(acts.includes('back 11 -> 10'), acts.join(', '));
+    assert.ok(!acts.includes('keep 11'));
+    assert.ok(r.limiter.maxConcurrent === 10 || r.limiter.maxConcurrent === 11);
+    await sim.end();
+  } finally { r.close(); }
+});
+
+test('concurrency: the learned table is persisted, reloaded after a restart, and emptied when the server configuration changes', async () => {
+  const home = tmp('sched-cap');
+  const r = rig({ home, config: { concurrency: { probeEveryMinutes: 1e6 } } });
+  r.m.slots = { total: 16, busy: 0, nCtx: 16384 }; r.m.props = { model: 'qwen-a', totalSlots: 16 };
+  const sim = simulate(r, peakAt10);
+  await sim.ticks(400);
+  assert.equal(r.limiter.maxConcurrent, 10);
+  await sim.end(); r.close({ keep: true });
+  const saved = JSON.parse(fs.readFileSync(path.join(home, 'control', 'capacity.json'), 'utf8'));
+  assert.deepEqual(saved.fingerprint, { slots: 16, ctx: 16384, model: 'qwen-a' });
+  assert.equal(saved.modes.alone.peak.level, 10);
+  // a restart: the proxy starts at its configured 16, the scheduler restores the best known level at its first measurement
+  const r2 = rig({ home, config: { concurrency: { probeEveryMinutes: 1e6 } } });
+  r2.m.slots = { total: 16, busy: 0, nCtx: 16384 }; r2.m.props = { model: 'qwen-a', totalSlots: 16 };
+  const sim2 = simulate(r2, peakAt10);
+  try {
+    await sim2.ticks(2);
+    assert.equal(r2.limiter.maxConcurrent, 10);
+    assert.match(r2.s.decisions().find((d) => d.rule === 'capacity.restore').action, /16 -> 10/);
+    // the server now has a larger context per slot, and its curve peaks at 6: the table starts again and the level follows
+    r2.m.slots.nCtx = 32768;
+    const peakAt6 = (L) => (L <= 6 ? 30 * L : 180 - 25 * (L - 6));
+    sim2.curve = peakAt6;
+    await sim2.ticks(500);
+    assert.ok(r2.s.decisions().some((d) => d.rule === 'capacity.reset' && /context 16384, .* -> .*context 32768/.test(d.reason)));
+    assert.equal(r2.limiter.maxConcurrent, 6, capRules(r2).map((d) => d.action).join(', '));
+    assert.equal(r2.s.status().capacity.modes.alone.best.level, 6);
+    assert.equal(r2.s.status().capacity.fingerprint.ctx, 32768);
+    await sim2.end();
+  } finally { r2.close(); }
+});
+
+test('concurrency.lowcap: work below normal is capped first when normal work is slow, and regains its share without it', async () => {
+  // a learned table: 16 (the server's slots) is the best level, 15 is known: no exploration; the per-request rate is set directly
+  const home = tmp('sched-low');
+  fs.mkdirSync(path.join(home, 'control'), { recursive: true });
+  const at = Date.parse('2026-12-07T12:00:00Z');
+  fs.writeFileSync(path.join(home, 'control', 'capacity.json'), JSON.stringify({ version: 1, fingerprint: null, modes: { alone: { levels: { 15: { agg: 255, per: 17, n: 20, at }, 16: { agg: 320, per: 20, n: 20, at } }, peak: null } } }));
+  const r = rig({ home, config: { concurrency: { minLevel: 14, sampleTicks: 2, probeEveryMinutes: 1e6 } } });
+  try {
+    let per = 20;
+    Object.assign(r.m.metrics, { tokensPredictedTotal: 0, tokensPredictedSecondsTotal: 0 });
+    const tick = async (n) => { for (let i = 0; i < n; i++) { const busy = r.limiter.active; r.m.slots = { total: 16, busy }; r.m.metrics.tokensPredictedSecondsTotal += busy * 15; r.m.metrics.tokensPredictedTotal += per * busy * 15; await r.ticks(1); } };
+    const bg = [], bgJobs = Array.from({ length: 30 }, () => r.limiter.schedule(() => new Promise((ok) => bg.push(ok)), null, 2));
+    await sleep(5);
+    await tick(10); // 20 tokens/s per request at 16 with background work only
+    assert.equal(r.s.status().capacity.modes.alone.bestPer, 20);
+    assert.equal(r.limiter.maxConcurrent, 16);
+    assert.equal(r.limiter.lowCap, null);
+    // a normal request arrives and generation slows to 6 tokens/s per request (< 0.5 x 20)
+    per = 6;
+    const nr = []; const normal = Array.from({ length: 3 }, () => r.limiter.schedule(() => new Promise((ok) => nr.push(ok)), null, 1));
+    await tick(4); // the first window still mixes both rates
+    assert.equal(r.limiter.lowCap, 14, 'the cap starts at the background work running, less lowStep');
+    for (let k = 0; k < 4; k++) bg.shift()(); // four background requests end: the normal ones start, not the background ones behind them
+    await sleep(5);
+    assert.equal(r.limiter.activeAtLeast(60), 3);
+    assert.ok(r.limiter.activeBelow(60) <= 14);
+    await tick(18);
+    assert.equal(r.limiter.lowCap, 1, 'down to minLowSlots');
+    const lc = r.s.decisions().filter((d) => d.rule === 'concurrency.lowcap').map((d) => d.action);
+    assert.equal(lc[0], 'cap work below 60 at 14 slots');
+    assert.match(r.s.decisions().find((d) => d.rule === 'concurrency.lowcap').reason, /per-request 6 tokens\/s < floor 9\.\d+ \(0.5 x best 19\.\d+\)/);
+    await tick(6);
+    assert.equal(r.limiter.maxConcurrent, 16, 'normal work alone never cuts the total for its own latency');
+    assert.ok(!r.s.decisions().some((d) => d.rule === 'concurrency.latency'));
+    // an interactive request comes: with the low work at its minimum, the total is cut
+    const ir = []; const inter = r.limiter.schedule(() => new Promise((ok) => ir.push(ok)), null, 0);
+    await tick(4);
+    assert.ok(r.s.decisions().some((d) => d.rule === 'concurrency.latency' && d.action === 'lower 16 -> 15'), 'the total is cut only after the low work is at its minimum');
+    // the normal and interactive work ends: background regains its share step by step, then the cap goes away
+    for (let k = 0; k < 20; k++) { while (nr.length) nr.shift()(); while (ir.length) ir.shift()(); await sleep(1); }
+    await sleep(5);
+    per = 20;
+    await tick(30);
+    assert.equal(r.limiter.lowCap, null);
+    assert.ok(r.s.decisions().some((d) => d.rule === 'concurrency.lowcap' && /no cap/.test(d.action)));
+    const all = Promise.all([...normal, inter, ...bgJobs]);
+    for (let k = 0; k < 200; k++) { for (const q of [bg, nr, ir]) while (q.length) q.shift()(); await sleep(2); }
+    await all;
+  } finally { r.close(); }
+});
+
+test('concurrency: memory low still lowers first; no generation counted means no sample and no decision', async () => {
   const r = rig();
   try {
-    // the speed comes from the counters between ticks (the momentary gauge may read 0 between decodes)
-    let rate = 2;
-    Object.assign(r.m.metrics, { tokensPredictedTotal: 0, tokensPredictedSecondsTotal: 0, predictedTokensPerSecond: 0 });
-    const ticks = async (n) => { for (let i = 0; i < n; i++) { r.m.metrics.tokensPredictedSecondsTotal += 10; r.m.metrics.tokensPredictedTotal += rate * 10; await r.ticks(1); } };
-    r.m.slots = { total: 16, busy: 10 };
-    await ticks(4);
-    assert.equal(r.limiter.maxConcurrent, 14);
-    await ticks(1);
-    assert.equal(r.limiter.maxConcurrent, 14, 'cooldown');
-    rate = 12; r.m.slots.busy = 4;
-    const release = []; const jobs = Array.from({ length: 16 }, () => r.limiter.schedule(() => new Promise((ok) => release.push(ok)), null, 1));
-    await sleep(10);
-    assert.ok(r.limiter.depth > 0);
-    await ticks(4);
-    assert.equal(r.limiter.maxConcurrent, 15);
-    assert.deepEqual(r.s.decisions().filter((d) => d.rule === 'concurrency').map((d) => d.action), ['lower 16 -> 14', 'raise 14 -> 15']);
+    Object.assign(r.m.metrics, { tokensPredictedTotal: 1000, tokensPredictedSecondsTotal: 100, predictedTokensPerSecond: 0 });
+    r.m.slots = { total: 16, busy: 12 };
+    await r.ticks(40); // busy slots, counters do not move (no request ended): nothing is learned
+    assert.equal(capRules(r).length, 0);
+    assert.deepEqual(r.s.status().capacity.modes, {});
     r.m.memAvailableGiB = 18; // below lowGiB (20)
-    await ticks(4);
-    assert.equal(r.limiter.maxConcurrent, 13);
-    for (;;) { if (!release.length) { await sleep(10); if (!release.length) break; } release.shift()(); }
-    await Promise.all(jobs);
+    await r.ticks(4);
+    assert.equal(r.limiter.maxConcurrent, 14);
+    assert.match(r.s.decisions().find((d) => d.rule === 'concurrency').reason, /MemAvailable 18 GiB < 20 GiB/);
   } finally { r.close(); }
 });
 
