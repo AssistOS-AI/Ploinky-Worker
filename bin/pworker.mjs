@@ -57,7 +57,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', '_execute-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', '_execute-batch']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -445,6 +445,101 @@ async function interactive(currentWorkingDirectory) {
   } finally { rl?.close(); }
 }
 
+// ---- the control plane (lib/control.mjs): `pworker status`, `pworker job ...`, `pworker gpu-window ...`
+const fmtNum = (n) => (n == null ? '-' : Number(n).toLocaleString('en-US'));
+function formatControlStatus(st) {
+  const lines = [`Ploinky Workers control status at ${st.at}`, ''];
+  lines.push('Upstreams');
+  const ups = Object.entries(st.upstreams);
+  if (!ups.length) lines.push('  (no upstream with work or server statistics)');
+  for (const [name, u] of ups) {
+    const srv = u.server ?? {};
+    lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}`);
+    if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
+    if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);
+  }
+  lines.push('', 'Jobs');
+  if (!st.jobs.length) lines.push('  (none)');
+  for (const j of st.jobs) {
+    const p = j.progress, r = j.rates, s = j.stats;
+    const queue = Object.entries(j.queue ?? {}).map(([u, q]) => `${u}: ${q.active} running, ${q.queued} queued${q.position ? ` (first at position ${q.position})` : ''}`).join('; ');
+    lines.push(`  ${j.id} ${j.state.toUpperCase()} ${j.priority} ${j.name} [${j.kind}]${j.pausedBy?.length ? ` paused by ${j.pausedBy.join(', ')}` : ''}`);
+    lines.push(`    progress ${fmtNum(p.done)}${p.total != null ? `/${fmtNum(p.total)}` : ''} done, ${fmtNum(p.failed)} failed; rate ${r.rowsPerMin ?? '-'} rows/min, ${r.outTokensPerSec ?? '-'} output tokens/s`);
+    lines.push(`    requests ${fmtNum(s.requests)} (${fmtNum(s.cacheHits)} cache hits, ${fmtNum(s.errors)} errors), tokens in ${fmtNum(s.inTokens)} out ${fmtNum(s.outTokens)}${s.usd ? `, $${s.usd.toFixed(4)}` : ''}${j.held ? `; ${j.held} requests held: ${j.heldReason}` : ''}${queue ? `; ${queue}` : ''}`);
+    if (s.lastError) lines.push(`    last error ${s.lastErrorAt}: ${s.lastError.slice(0, 160)}`);
+    if (j.error) lines.push(`    ${j.error}`);
+  }
+  const gw = st.gpuWindow;
+  lines.push('', 'GPU window');
+  if (gw.configured === false) lines.push('  not configured');
+  else if (!gw.current) lines.push('  none so far');
+  else lines.push(`  ${gw.current.id} ${gw.current.state}${gw.open ? ' (open)' : ''}: ${gw.current.reason}${gw.current.error ? `; ${gw.current.error}` : ''}`);
+  const cost = Object.entries(st.costByPurpose24h ?? {});
+  lines.push('', 'Cost of paid upstreams per purpose, last 24 h');
+  if (!cost.length) lines.push('  (none)');
+  for (const [purpose, c] of cost) lines.push(`  ${purpose}: $${c.usd.toFixed(4)}, ${fmtNum(c.requests)} requests, tokens in ${fmtNum(c.inTokens)} out ${fmtNum(c.outTokens)}`);
+  return lines.join('\n') + '\n';
+}
+async function controlStatus() {
+  if (!(await runningPid()) && !process.env.PWORKER_URL) { console.log(`No Ploinky Workers proxy runs for ${home}. Start it with: pworker start`); process.exitCode = 1; return; }
+  const st = await client().control.status();
+  if (args.includes('--json')) json(st); else process.stdout.write(formatControlStatus(st));
+}
+const JOB_USAGE = 'Usage: pworker job submit TASK.md|TASK.json --purpose P [--priority interactive|normal|background] [--rows ROWS.jsonl | --input JSON] [--cwd DIR] [--parallel N] [--name NAME] [--upstream NAME[,NAME]] [--paused]\n' +
+  '       pworker job register --purpose P [--priority C] [--name NAME] [--upstream NAME[,NAME]] [--total N]\n' +
+  '       pworker job list [--all] | show ID | results ID [--limit N] | pause ID | resume ID | cancel ID\n' +
+  '       pworker job progress ID [--done N] [--failed N] [--total N] [--note TEXT] | finish ID [--failed TEXT]';
+async function jobCommand() {
+  const sub = args[1], id = args[2];
+  const c = client().control;
+  const intOpt = (name) => { const v = option(name); if (v == null) return undefined; const n = Number(v); if (!Number.isSafeInteger(n)) throw new Error(`--${name} must be a whole number`); return n; };
+  const upstreams = option('upstream') ? option('upstream').split(',').filter(Boolean) : [];
+  if (!sub || sub === 'help') { console.log(JOB_USAGE); return; }
+  await startProxy();
+  if (sub === 'submit' || sub === 'register') {
+    const purpose = option('purpose');
+    if (!purpose) throw new Error('--purpose is required\n' + JOB_USAGE);
+    const base = { purpose, priority: option('priority', 'normal'), name: option('name', purpose), upstreams, ...(args.includes('--paused') ? { paused: true } : {}) };
+    if (sub === 'register') { const j = await c.submit({ ...base, kind: 'external', total: intOpt('total') ?? null }); json({ id: j.id, state: j.state, priority: j.priority, purpose: j.purpose, use: `send the header x-pworker-job: ${j.id} with every model request (soplang-nlu clients: SOP_LLM_JOB=${j.id})` }); return; }
+    const file = args[2];
+    if (!file || file.startsWith('--') || !fs.existsSync(file)) throw new Error('A task file is required\n' + JOB_USAGE);
+    let input; const raw = option('input'); if (raw != null) { try { input = JSON.parse(raw); } catch { input = raw; } }
+    const rows = option('rows');
+    const cwd = option('cwd');
+    const j = await c.submit({ ...base, kind: 'workflow', taskFile: path.resolve(file), ...(rows ? { rowsFile: path.resolve(rows) } : {}), ...(input !== undefined ? { input } : {}),
+      ...(cwd ? { cwd: fs.realpathSync(path.resolve(cwd)) } : {}), parallel: intOpt('parallel') ?? 4 });
+    json({ id: j.id, state: j.state, priority: j.priority, rows: j.progress.total }); return;
+  }
+  if (sub === 'list') { const r = await c.jobs(args.includes('--all')); json(r.data.map((j) => ({ id: j.id, state: j.state, priority: j.priority, name: j.name, kind: j.kind, progress: j.progress, rates: j.rates, held: j.held }))); return; }
+  if (!id) throw new Error(JOB_USAGE);
+  if (sub === 'show') { json(await c.job(id)); return; }
+  if (sub === 'results') { json((await c.results(id, intOpt('limit') ?? 100)).data); return; }
+  if (['pause', 'resume', 'cancel'].includes(sub)) { const j = await c.action(id, sub); json({ id: j.id, state: j.state, pausedBy: j.pausedBy }); return; }
+  if (sub === 'progress') { const j = await c.action(id, 'progress', { done: intOpt('done') ?? null, failed: intOpt('failed') ?? null, total: intOpt('total') ?? null, note: option('note') }); json({ id: j.id, progress: j.progress }); return; }
+  if (sub === 'finish') { const j = await c.action(id, 'finish', option('failed') ? { state: 'failed', error: option('failed') } : { state: 'completed' }); json({ id: j.id, state: j.state }); return; }
+  throw new Error(JOB_USAGE);
+}
+async function gpuWindowCommand() {
+  await startProxy();
+  const c = client().control;
+  if (args[1] === 'status') { json(await c.gpuWindow()); return; }
+  const reason = option('reason'), run = option('run');
+  if (!reason || !run) throw new Error('Usage: pworker gpu-window --reason TEXT --run "COMMAND" [--cwd DIR] [--detach] | pworker gpu-window status');
+  const opened = await c.openGpuWindow({ reason, run, cwd: fs.realpathSync(path.resolve(option('cwd', process.cwd()))) });
+  console.log(`GPU window ${opened.id} opened: ${reason}`);
+  if (args.includes('--detach')) { console.log(`Follow it with: pworker gpu-window status (log: ${opened.logFile})`); return; }
+  let seen = 0;
+  for (;;) {
+    await sleep(5000);
+    const st = await c.gpuWindow();
+    const w = st.current;
+    if (!w || w.id !== opened.id) { console.log('The window record is gone; see pworker gpu-window status'); process.exitCode = 1; return; }
+    for (const step of w.steps.slice(seen)) console.log(`${step.at} ${step.text}`);
+    seen = w.steps.length;
+    if (!st.open) { if (w.state !== 'done' || w.commandExit !== 0) process.exitCode = 1; return; }
+  }
+}
+
 async function main() {
   if (command === 'help' || args.includes('--help') || args.includes('-h')) { process.stdout.write(HELP); return; }
   ensureUserHome();
@@ -457,6 +552,9 @@ async function main() {
   // A directory opens the menu there, unless its name is a subcommand (a folder named "stats" must not hijack `pworker stats`).
   if (args.length === 1 && (!KNOWN_COMMANDS.has(command) || command.includes('/')) && fs.existsSync(command) && fs.statSync(command).isDirectory()) return interactive(fs.realpathSync(command));
   if (command === '_execute-batch') return executeDetachedBatch(args[1]);
+  if (command === 'status' && !args[1]) return controlStatus();
+  if (command === 'job') return jobCommand();
+  if (command === 'gpu-window') return gpuWindowCommand();
   if (command === '--status' || command === 'status') {
     const store = jobStore(home);
     const found = args[1] ? publicJob(store.view(args[1])) : store.list().map(publicJob);
