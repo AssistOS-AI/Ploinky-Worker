@@ -57,7 +57,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', '_execute-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', '_execute-batch']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -591,6 +591,36 @@ async function gpuJobCommand() {
   throw new Error(GPU_JOB_USAGE);
 }
 
+// `pworker wait ID [--timeout SECONDS]`: blocks (one long poll a minute, no output until the end) until a job (job-...), a GPU job or
+// workflow chain (gpu-...) or a GPU window (gw-...) ends. Exit code: 0 completed/done, 1 failed, 2 cancelled, 3 stalled, 4 timeout,
+// 6 unknown id or no proxy.
+async function waitCommand() {
+  const id = args[1];
+  if (!id) { console.error('Usage: pworker wait ID [--timeout SECONDS]'); process.exitCode = 6; return; }
+  const deadline = option('timeout') ? Date.now() + Number(option('timeout')) * 1000 : Infinity;
+  if (!(await runningPid()) && !process.env.PWORKER_URL) { console.error(`No Ploinky Workers proxy runs for ${home}`); process.exitCode = 6; return; }
+  const c = client();
+  for (;;) {
+    const seconds = Math.max(1, Math.min(55, Math.floor((deadline - Date.now()) / 1000)));
+    let r;
+    try { r = await c.request(`/v1/control/wait/${encodeURIComponent(id)}?seconds=${seconds}`, { method: 'GET', timeoutMs: (seconds + 30) * 1000 }); }
+    catch (e) { await sleep(10_000); if (Date.now() > deadline) { process.exitCode = 4; return; } continue; } // a proxy restart: try again
+    const o = await r.json();
+    if (r.status === 404) { console.error(o.error?.message ?? 'unknown id'); process.exitCode = 6; return; }
+    if (o.ended) { console.log(JSON.stringify({ id: o.id, type: o.type, state: o.state, why: o.why ?? null })); process.exitCode = o.code; return; }
+    if (Date.now() >= deadline) { console.log(JSON.stringify({ id: o.id, type: o.type, state: o.state, timeout: true })); process.exitCode = 4; return; }
+  }
+}
+async function eventsCommand() {
+  const since = option('since', '1h');
+  const rel = /^(\d+)([mhd])$/.exec(since);
+  const at = rel ? new Date(Date.now() - Number(rel[1]) * { m: 60_000, h: 3600_000, d: 86400_000 }[rel[2]]).toISOString() : since;
+  const r = await client().request(`/v1/control/events?since=${encodeURIComponent(at)}`, { method: 'GET' });
+  const j = await r.json();
+  if (args.includes('--json')) { json(j.data); return; }
+  for (const e of j.data) console.log(`${e.at} ${e.type} ${e.id} ${e.state}${e.name ? ` ${e.name}` : ''}${e.why ? `: ${e.why}` : ''}`);
+}
+
 async function main() {
   if (command === 'help' || args.includes('--help') || args.includes('-h')) { process.stdout.write(HELP); return; }
   ensureUserHome();
@@ -607,6 +637,8 @@ async function main() {
   if (command === 'job') return jobCommand();
   if (command === 'gpu-window') return gpuWindowCommand();
   if (command === 'gpu-job') return gpuJobCommand();
+  if (command === 'wait') return waitCommand();
+  if (command === 'events') return eventsCommand();
   if (command === '--status' || command === 'status') {
     const store = jobStore(home);
     const found = args[1] ? publicJob(store.view(args[1])) : store.list().map(publicJob);
