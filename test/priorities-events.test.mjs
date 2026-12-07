@@ -81,6 +81,9 @@ test('limiter: numeric priorities order the queue, a runtime change re-ranks que
   const runs = [job('n1', 65), job('n2', 65), job('n3', 65), job('n4', 65)];
   await sleep(10);
   assert.deepEqual(started, ['n1', 'n2', 'n3'], 'priority 65 takes at most 3 of 4 slots');
+  // the status names the rule that holds the head of the queue (a free slot is kept for priority >= 80)
+  assert.deepEqual({ ...l.headWait(), reason: undefined }, { level: 65, cap: 3, rule: 'P5', reason: undefined });
+  assert.match(l.headWait().reason, /priority 65 may use 3 of 4 slots \(priorities rule P5/);
   runs.push(job('i1', 100));
   await sleep(10);
   assert.deepEqual(started.slice(3), ['i1'], 'interactive takes the slot kept free');
