@@ -464,6 +464,16 @@ function formatControlStatus(st) {
     }
     if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
     if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);
+    const sc = u.slotCache;
+    if (sc) {
+      const pct = (x) => (x == null ? '-' : `${Math.round(x * 100)}%`);
+      const line = (x) => `${x.requests} requests, cache hit ${pct(x.cacheHitShare)} of ${fmtNum(x.promptTokens)} prompt tokens, mean prompt ${x.meanPromptMs ?? '-'} ms`;
+      lines.push(`    prompt cache (last ${sc.windowMinutes} min; slot placement ${sc.enabled ? 'ON' : 'off'}): placed ${line(sc.placedOn)}; server's choice ${line(sc.placedOff)}`);
+      lines.push(`      placements ${sc.counts.placed} (${sc.counts.matched} on a slot holding the prefix), ${sc.counts.unplaced} without an idle slot, ${sc.counts.bypass} overdue; foreign tasks seen ${sc.counts.foreign}`);
+      if (sc.enabled) lines.push(`      slots: ${sc.slots.map((x) => `${x.id}${x.busy ? '*' : x.foreign ? '!' : ''}=${x.family ?? '-'}`).join(' ')}   (* busy, ! foreign)`);
+      for (const [f, x] of Object.entries(sc.byFamily).slice(0, 8)) lines.push(`      family ${f}: ${line(x)}`);
+      for (const [p, x] of Object.entries(sc.byPurpose).slice(0, 8)) lines.push(`      purpose ${p}: ${line(x)}`);
+    }
   }
   lines.push('', 'Jobs');
   if (!st.jobs.length) lines.push('  (none)');

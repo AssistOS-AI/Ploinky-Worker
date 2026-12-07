@@ -496,6 +496,53 @@ to turn it off.
 `pworker gpu-job plan` is a dry run: it prints every step, its effective priority, its need and the rule that would
 decide it now. `pworker gpu-job submit|list|show|cancel|decisions` manage the jobs.
 
+### Prompt-cache-aware slot placement (`slotCache`)
+
+A llama.cpp server keeps, per slot, the KV cache of the last prompt that slot processed. A request whose prompt starts like that
+prompt skips the shared part. When the server picks slots itself, requests of different prompt families land on any idle slot and
+evict one another. With `slotCache`, the proxy places every chat request of the upstream on a slot itself. Every client of the server
+goes through the proxy, so the proxy's own record of each slot is reliable. The code is `lib/slot-cache.mjs`.
+
+- **The slot view.** Per slot: whether a request of the proxy runs there, and the prompt it processed last. The server's `/slots`
+  is polled every `pollMs` to check the view. A slot that runs a task the proxy did not send is marked foreign and is not chosen
+  while that lasts; its record is dropped. A slot whose cache is empty loses its record.
+- **The prefix of a request.** The prompt text (each chat message's role and text, in order) is cut into blocks of `blockChars`.
+  Block i is named by a hash of everything up to its end, so two prompts share their first k blocks exactly when their first k
+  hashes are equal. The request's family is the hash of its first `familyChars` characters, or of the client header
+  `x-pworker-prefix` when the client sends one.
+- **Placement.** When the limiter may start a request, the placer looks at the queued requests it could start instead of the head.
+  These are requests of the head's base priority and, with fair sharing, of the head's purpose, so priorities and purposes keep
+  their order. The pair of request and idle slot with the longest shared prefix goes first (at least `minMatchBlocks` blocks).
+  - A request that has waited more than `maxBypassMs` is never passed over again.
+  - Without a match, the head takes a slot by the families' shares: each family's share of the slots follows its demand (requests
+    running and queued). The slot taken is, in order: an empty slot; a slot of a family holding more than its share; a slot of a
+    family with no demand now; then the least recently used idle slot.
+  - The request carries `id_slot` of an idle slot and `cache_prompt: true`, so it never waits behind another request inside the
+    server. When the view has no idle slot, the request goes without `id_slot`.
+- **Measures.** From each answer's `timings` (`prompt_n`, `cache_n`, `prompt_ms`), kept for `windowMinutes` per prefix family and
+  purpose, split by placed and not placed:
+  - the cache-hit share (`cache_n` over all prompt tokens);
+  - the mean prompt time.
+
+  They appear in `pworker status` under the upstream, and as `prompt_n`, `cache_n`, `prompt_ms`, `slot` and `prefix_family` in the
+  request log.
+
+| Key of `providers.<name>.slotCache` | Meaning (default) |
+| --- | --- |
+| `enabled` | Placement on (false: only the measures) |
+| `slots` | The server's slots (learned from `/slots`) |
+| `pollMs` | How often `/slots` is read (2000) |
+| `blockChars` | Characters of a prefix block (256) |
+| `maxChars` | Characters of a prompt that are hashed (131072) |
+| `familyChars` | Characters that name a family (1024) |
+| `minMatchBlocks` | Shared blocks that count as a cache match (2) |
+| `maxBypassMs` | The longest a request may be passed over for better matches (15000) |
+| `candidates` | Queued requests looked at per start (64) |
+| `windowMinutes` | The window of the measures (30) |
+
+An upstream with `serverStats: true` gets the measures with placement off. `POST /v1/control/slot-cache {"upstream": "qwen",
+"enabled": true}` switches placement at runtime, and `GET /v1/control/slot-cache` returns the slot view and the measures.
+
 ### Job kinds and workflows
 
 A job kind is a Markdown file (`<kindsDir>/<kind>.md`) with these sections, each holding JSON:

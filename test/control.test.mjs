@@ -281,3 +281,26 @@ test('status: the share of each purpose and the batch sizes of batched phases, i
     await Promise.all([a, b]);
   } finally { t.llama.release(); await t.close(); }
 });
+
+test('slot cache: switched on at runtime, a request is placed on the idle slot the server reports, and `pworker status` shows the measures', async () => {
+  const t = await fixture();
+  try {
+    let r = await fetch(`${t.url}/v1/control/slot-cache`);
+    assert.equal((await r.json()).data[0].enabled, false, 'off by default');
+    await t.post({ model: 'm', messages: [{ role: 'user', content: 'before' }] }, { 'x-pworker-cache': 'off' });
+    assert.equal(t.llama.bodies.at(-1).body.id_slot, undefined);
+    r = await fetch(`${t.url}/v1/control/slot-cache`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ upstream: 'qwen', enabled: true }) });
+    assert.equal(r.status, 200);
+    await until(async () => (await (await fetch(`${t.url}/v1/control/slot-cache`)).json()).data[0].slots.length === 2);
+    await t.post({ model: 'm', messages: [{ role: 'user', content: 'after' }] }, { 'x-pworker-cache': 'off' });
+    const sent = t.llama.bodies.at(-1).body;
+    assert.equal(sent.id_slot, 1, 'slot 0 runs a task the proxy did not send');
+    assert.equal(sent.cache_prompt, true);
+    r = await fetch(`${t.url}/v1/control/slot-cache`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ upstream: 'nope', enabled: true }) });
+    assert.equal(r.status, 404);
+    const { execFile } = await import('node:child_process');
+    const out = await new Promise((ok, no) => execFile(process.execPath, [path.resolve('bin/pworker.mjs'), 'status'], { env: { ...process.env, PWORKER_URL: t.url, PWORKER_HOME: t.root }, encoding: 'utf8', timeout: 30000 }, (e, o, err) => (e ? no(new Error(`${e.message}\n${err}`)) : ok(o))));
+    assert.match(out, /prompt cache \(last 30 min; slot placement ON\)/);
+    assert.match(out, /slots: 0!=- 1=/);
+  } finally { await t.close(); }
+});
