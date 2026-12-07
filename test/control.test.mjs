@@ -251,3 +251,33 @@ test('neverStartModels: start blocks are dropped, the local-llm provider is remo
     assert.equal(r.status, 404);
   } finally { await t.close(); }
 });
+
+test('status: the share of each purpose and the batch sizes of batched phases, in JSON and in `pworker status`', async () => {
+  const t = await fixture({ maxConcurrent: 1 });
+  try {
+    // a calibrated phase key, written as the calibrator writes it
+    fs.mkdirSync(path.join(t.root, 'control'), { recursive: true });
+    fs.writeFileSync(path.join(t.root, 'control', 'batch-sizes.json'), JSON.stringify({ version: 1, decisions: [{ at: '2026-12-07T12:00:00Z', rule: 'batch.calibrate', key: 'judge#abc|small=qwen/m', action: 'choose 10', reason: 'every size measured' }],
+      keys: { 'judge#abc|small=qwen/m': { chosen: 10, at: '2026-12-07T12:00:00Z', baseline: 0.9, baselineN: 6, sizes: { 1: { itemsPerSlotSecond: 0.3, agreement: 1, accuracy: 0.8, scored: 20, invalidRate: 0, splitRate: 0, qualifies: true, why: 'qualifies' }, 10: { itemsPerSlotSecond: 0.9, agreement: 0.97, accuracy: 0.8, scored: 20, invalidRate: 0, splitRate: 0, qualifies: true, why: 'qualifies' }, 20: { itemsPerSlotSecond: 1.1, agreement: 0.6, accuracy: null, scored: 0, invalidRate: 0.2, splitRate: 0.5, qualifies: false, why: 'split rate 50% > 20%' } } } } }));
+    t.llama.hold();
+    const a = t.post({ model: 'm', messages: [{ role: 'user', content: 'one' }] }, { 'x-pworker-purpose': 'test:judge', 'x-pworker-cache': 'off' });
+    await until(() => t.llama.bodies.length === 1);
+    const b = t.post({ model: 'm', messages: [{ role: 'user', content: 'two' }] }, { 'x-pworker-purpose': 'test:generate', 'x-pworker-cache': 'off' });
+    await until(async () => (await t.client.control.status()).upstreams.qwen.byPurpose['test:generate']?.queued === 1);
+    const st = await t.client.control.status();
+    assert.equal(st.upstreams.qwen.byPurpose['test:judge'].running, 1);
+    assert.equal(st.upstreams.qwen.byPurpose['test:judge'].runningShare, 1);
+    assert.equal(st.batching.keys['judge#abc|small=qwen/m'].chosen, 10);
+    const { execFile } = await import('node:child_process');
+    // asynchronous: the proxy under test runs in this process
+    const out = await new Promise((ok, no) => execFile(process.execPath, [path.resolve('bin/pworker.mjs'), 'status'], { env: { ...process.env, PWORKER_URL: t.url, PWORKER_HOME: t.root }, encoding: 'utf8', timeout: 30000 }, (e, o, err) => (e ? no(new Error(`${e.message}\n${err}`)) : ok(o))));
+    assert.match(out, /test:judge: 1 running \(100%\), 0 queued/);
+    assert.match(out, /test:generate: 0 running \(0%\), 1 queued/);
+    assert.match(out, /judge#abc\|small=qwen\/m: size 10/);
+    assert.match(out, /\s10\* +0\.9 +0\.97 +0\.8 \(20\)/);
+    assert.match(out, /split rate 50% > 20%/);
+    assert.match(out, /\[batch\.calibrate\] judge#abc\|small=qwen\/m: choose 10/);
+    t.llama.release();
+    await Promise.all([a, b]);
+  } finally { t.llama.release(); await t.close(); }
+});

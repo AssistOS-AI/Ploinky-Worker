@@ -457,6 +457,11 @@ function formatControlStatus(st) {
     const srv = u.server ?? {};
     lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued ${u.queued.byBand ? `${Object.entries(u.queued.byBand).map(([b, n]) => `${b} ${n}`).join(', ') || 'none'}${u.queued.best != null ? ` (highest ${u.queued.best})` : ''}` : `interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}`}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}${u.lowCap != null ? `; work below ${u.lowBelow} capped at ${u.lowCap} slots` : ''}`);
     if (u.headWait) lines.push(`    next in queue (priority ${u.headWait.level}) waits: ${u.headWait.reason}`);
+    const shares = Object.entries(u.byPurpose ?? {});
+    if (shares.length) {
+      lines.push(`    per purpose (${u.fairShare ? 'fair share within a priority' : 'fair share off'}; last 10 min):`);
+      for (const [p, x] of shares.sort((a, b) => b[1].running - a[1].running || b[1].queued - a[1].queued)) lines.push(`      ${p}: ${x.running} running (${Math.round(x.runningShare * 100)}%), ${x.queued} queued, ${x.started10m} started (${Math.round(x.startShare * 100)}% of starts), ${x.ended10m} ended${x.priority != null ? `, priority ${x.priority}` : ''}`);
+    }
     if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
     if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);
   }
@@ -490,6 +495,11 @@ function formatControlStatus(st) {
         lines.push(`      level  output tok/s  per request  samples`);
         for (const e of t.levels) lines.push(`      ${String(e.level).padStart(5)}${e.level === t.best?.level ? '*' : ' '} ${String(e.agg).padStart(12)}  ${String(e.per ?? '-').padStart(11)}  ${String(e.samples).padStart(7)}${e.known ? '' : ' (stale)'}`);
       }
+      if (cap.calibration) lines.push(`    calibrating: level ${cap.calibration.level} (${cap.calibration.phase}) of ${cap.calibration.levels.join(', ')}, from ${cap.calibration.from}; measured ${cap.calibration.results.map((r) => `${r.level}: ${r.agg} tokens/s`).join(', ') || 'nothing yet'}`);
+      for (const [mode, t] of Object.entries(cap.modes ?? {})) for (const k of (t.calibrations ?? []).slice(-1)) {
+        lines.push(`    last calibration (${mode}) ${k.at}: chose ${k.chosen}${k.abandoned ? ' (ended early)' : ''}`);
+        for (const r of k.results) lines.push(`      level ${String(r.level).padStart(3)}: ${r.agg ?? '-'} output tokens/s, ${r.per ?? '-'} per request, prompt ${r.promptPerSec ?? '-'} tokens/s; requests/min ${Object.entries(r.requestsPerMinute ?? {}).map(([p, n]) => `${p} ${n}`).join(', ') || '-'}`);
+      }
       if (cap.last) lines.push(`    last window: level ${cap.last.level}, ${cap.last.agg ?? '-'} tokens/s, ${cap.last.per ?? '-'} per request, ${cap.last.sample ? 'a sample' : cap.last.settled ? 'not saturated or nothing counted' : 'settling after a change'}`);
     }
     for (const r of sch.running) lines.push(`  RUNNING ${r.id} ${r.name}/${r.step} (${r.mode}, ${r.priority}): ${r.progress ?? 'no progress line yet'}${r.fraction != null ? ` (${(r.fraction * 100).toFixed(1)}%)` : ''}; last progress ${r.lastProgressAt}; why: ${r.why}`);
@@ -498,6 +508,21 @@ function formatControlStatus(st) {
     lines.push('  decisions:');
     for (const d of sch.decisions.slice(-12)) lines.push(`    ${d.at} [${d.rule}] ${d.action}: ${d.reason}`);
   }
+  const bt = st.batching;
+  lines.push('', 'Batch sizes of batched phases');
+  const bkeys = Object.entries(bt?.keys ?? {});
+  if (!bkeys.length) lines.push('  (no calibrated phase yet)');
+  for (const [key, r] of bkeys) {
+    lines.push(`  ${key}: ${r.chosen != null ? `size ${r.chosen}` : 'no size yet'}${r.calibrating ? ' (calibrating now)' : ''}${r.at ? `, chosen ${r.at}` : ''}${r.recheck ? `; recheck: ${r.recheck}` : ''}${r.baseline != null ? `; single answers agree with themselves ${r.baseline} (${r.baselineN})` : ''}`);
+    if (r.sizes) {
+      lines.push('     size  items/slot-s  agreement  accuracy (n)  invalid  split  verdict');
+      for (const [s, v] of Object.entries(r.sizes)) lines.push(`    ${String(s).padStart(5)}${Number(s) === r.chosen ? '*' : ' '} ${String(v.itemsPerSlotSecond ?? '-').padStart(12)}  ${String(v.agreement ?? '-').padStart(9)}  ${String(v.accuracy != null ? `${v.accuracy} (${v.scored})` : '-').padStart(12)}  ${String(v.invalidRate ?? '-').padStart(7)}  ${String(v.splitRate ?? '-').padStart(5)}  ${v.why}`);
+    }
+    if (r.audit) lines.push(`    audits: ${r.audit.agreement} agreement over the last ${r.audit.n}`);
+    if (r.auditAccuracy) lines.push(`    audits: ${r.auditAccuracy.accuracy} accuracy over the last ${r.auditAccuracy.n}`);
+    if (r.running) lines.push(`    running: sizes ${r.running.sizes.join(', ')} since ${r.running.startedAt}; ${Object.entries(r.running.stats).map(([s, x]) => `${s}: ${x.requests}/${x.planned} requests, ${x.controls}/${x.plannedControls} controls`).join('; ')}`);
+  }
+  for (const d of (bt?.decisions ?? []).slice(-8)) lines.push(`    ${d.at} [${d.rule}] ${d.key}: ${d.action}: ${d.reason}`);
   const gw = st.gpuWindow;
   lines.push('', 'GPU window');
   if (gw.configured === false) lines.push('  not configured');
