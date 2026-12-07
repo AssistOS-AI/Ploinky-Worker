@@ -196,15 +196,15 @@ In Markdown, the two are fenced sections:
 ````markdown
 ### validate
 
-```js
+~~~js
 if (!['accept', 'reject'].includes(result?.verdict)) return 'verdict must be accept or reject';
-```
+~~~
 
 ### calibrate
 
-```json
+~~~json
 {"sizes": [1, 10, 20, 30, 50, 100], "compare": ["verdict"], "expected": "gold", "format": "lines", "minutes": 8}
-```
+~~~
 ````
 
 What a first measurement on the local Qwen showed is in [the batching experiment](docs/batch-experiment-2026-12-07.md).

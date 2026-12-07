@@ -39,7 +39,7 @@ pworker flush --async</code></pre></div>
       <h2>Checking answers and choosing the batch size</h2>
       <p>Nobody knows the right batch size in advance: larger batches save requests and prompt tokens, but answers may drift. A batched phase can declare a <code>validate</code> check for one answer and a <code>calibrate</code> block. pworker then measures sizes by itself and keeps the best one that does not change the answers. No model judges; only the phase's own check, its compare fields and any known answers the items carry.</p>
       <div class="codebox"><div class="terminalhead">a judged phase</div><pre><code>{
-  "judge": {
+  "begin": {
     "tier": "small",
     "template": "Judge the goal...\nINPUT:\n${row}",
     "batch": true,
