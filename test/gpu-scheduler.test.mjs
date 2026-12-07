@@ -244,6 +244,21 @@ test('priority: numbers decide window.outranks; a runtime change is logged and u
   } finally { r.close(); }
 });
 
+test('window: busy server slots of direct clients count as normal (60) work; a lower training waits, a higher one opens', async () => {
+  const r = rig({ config: { window: { idleMinutes: 1e6 } } });
+  try {
+    r.m.slots.busy = 5; // clients that do not go through the proxy
+    const low = r.s.submit({ name: 'train-low', priority: 50, mode: 'exclusive', command: 'true', cwd: r.home });
+    await r.ticks(2);
+    assert.equal(r.win.opened.length, 0);
+    assert.match(r.s.get(low.id).why, /60 \(normal\)/);
+    r.s.setPriority(low.id, 70, { by: 'test' });
+    await r.ticks(1);
+    assert.equal(r.win.opened.length, 1);
+    await r.waitState(low.id, ['done']);
+  } finally { r.close(); }
+});
+
 test('qwen.parallel: the slot count for the next start rises after much deferral and falls after a memory ladder', async () => {
   const r = rig({ config: { qwen: { maxParallel: 24 } } });
   try {
@@ -295,5 +310,12 @@ test('job kinds and workflows: declared in Markdown, parameters checked and quot
     fs.writeFileSync(path.join(dir, 'r.json'), '{"a": 2}');
     assert.equal(evaluateDecision({ values: { a: 'r.json#a' }, rule: 'a > 1' }, dir).take, true);
     assert.equal(evaluateDecision({ values: { a: 'none.json#a' }, rule: 'a > 1' }, dir).take, false);
+    // A constant of the workflow (a threshold parameter) is a number value.
+    assert.equal(evaluateDecision({ values: { a: 'r.json#a', gain: '0.5' }, rule: 'a >= 1 + gain' }, dir).take, true);
+    assert.equal(evaluateDecision({ values: { a: 'r.json#a', gain: 1.5 }, rule: 'a >= 1 + gain' }, dir).take, false);
+    // Resources may take parameters: a generic CPU kind gets its memory need and stall time from the workflow.
+    const cpu = parseKind('# cpu-command\n\n## parameters\n\n```json\n{"command": {"type": "text"}, "memGiB": {"type": "number", "default": 8}, "stallMinutes": {"type": "int", "default": 120}}\n```\n\n## command\n\n```bash\nbash -ec ${command}\n```\n\n## resources\n\n```json\n{"mode": "cpu", "memGiB": "${memGiB}", "stallMinutes": "${stallMinutes}", "cwd": "/srv"}\n```\n');
+    const c1 = instantiate(cpu, { command: 'echo hi', memGiB: 24 });
+    assert.equal(c1.memGiB, 24); assert.equal(c1.stallTimeoutMs, 120 * 60_000); assert.equal(c1.command, "bash -ec 'echo hi'");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

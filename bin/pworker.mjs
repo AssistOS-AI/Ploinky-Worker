@@ -572,9 +572,9 @@ async function gpuJobCommand() {
     const j = await r.json();
     if (!r.ok) throw new Error(j?.error?.message ?? `status ${r.status}`);
     if (sub === 'submit' || args.includes('--json')) { json(j); return; }
-    console.log(`Plan of ${j.name} (${j.priority}); measurements: ${typeof j.measured === 'string' ? j.measured : JSON.stringify(j.measured)}`);
+    console.log(`Plan of ${j.name} (priority ${j.priority}${j.prioritySource ? ` from ${j.prioritySource}` : ''}); measurements: ${typeof j.measured === 'string' ? j.measured : JSON.stringify(j.measured)}`);
     j.steps.forEach((s, k) => {
-      console.log(`\n${k + 1}. ${s.name}${s.kind ? ` [${s.kind}]` : ''} - ${s.mode}${s.mode !== 'decision' ? `, needs ${s.needGiB} GiB${s.learnedPeaksGiB.length ? ` (learned peaks ${s.learnedPeaksGiB.join(', ')})` : ''}, stall after ${s.stallTimeoutMs / 1000} s, progress ${s.progress ?? 'any output'}${s.progressFile ? ` in ${s.progressFile}` : ''}` : ''}`);
+      console.log(`\n${k + 1}. ${s.name}${s.kind ? ` [${s.kind}]` : ''} - ${s.mode}${s.priority != null ? `, priority ${s.priority}` : ''}${s.mode !== 'decision' ? `, needs ${s.needGiB} GiB${s.learnedPeaksGiB.length ? ` (learned peaks ${s.learnedPeaksGiB.join(', ')})` : ''}, stall after ${s.stallTimeoutMs / 1000} s, progress ${s.progress ?? 'any output'}${s.progressFile ? ` in ${s.progressFile}` : ''}` : ''}`);
       if (s.command) console.log(`   cwd ${s.cwd}; launcher: ${s.launcher}\n   $ ${s.command}`);
       for (const [k2, v] of Object.entries(s.inputs)) console.log(`   input ${k2}: ${v}`);
       if (s.missingInputs.length) console.log(`   MISSING inputs: ${s.missingInputs.join('; ')}`);
