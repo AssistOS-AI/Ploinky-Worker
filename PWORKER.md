@@ -304,13 +304,48 @@ continues the chain.
 | `memory.ladder` | MemAvailable < `memory.pressureGiB`: one rung per tick: pause background LLM jobs, halve the proxy's concurrency, stop the lowest-priority GPU job (queued again), and below `criticalGiB` stop the server with its stop command. |
 | `memory.recover` | MemAvailable ≥ `recoverGiB` for `recoverTicks`: resume what the ladder paused, and start a server that the ladder stopped. |
 | `qwen.health` | The server should be up but health failed `healthFailTicks` times, and no other program holds the GPU lock: restart it with its scripts. |
-| `concurrency` | The proxy's concurrency to the server is lowered by a step when memory is low or the per-request speed is below `speedFloorTps`; raised by 1 when requests are deferred and memory is fine; with a cooldown. |
+| `concurrency` | The proxy's concurrency to the server (its level), learned from the server's output (see below). Memory first: MemAvailable < `memory.lowGiB` lowers it by `concurrency.step`. |
+| `concurrency.lowcap` | Work of priority ≥ `priorityFrom` (60) waits or runs and the per-request rate is below `latencyFraction` (0.5) × the best learned per-request rate: work below `priorityFrom` is capped first, `lowStep` (2) slots fewer per window, down to `minLowSlots` (1). Without such work the cap rises by `lowStep` per window and goes away. |
+| `concurrency.latency` | The same, with the low work already at its minimum and work of priority ≥ `latencyCutFrom` (80) present: the level is lowered by 1. One priority alone (a batch of normal requests) never trades the server's output for its own latency. |
+| `capacity.reset` / `capacity.restore` | The server's slots, context per slot or model changed: the learned table starts empty. At the first measurement after a start: the level is set to the best known one. |
 | `admit.disk` | Nothing starts while disk free < `disk.minFreeGiB`. |
 | `admit.shared` / `admit.cpu` | Start when MemAvailable − need ≥ `memory.marginGiB` (shared: and no exclusive step runs). Shared steps get `sharedEnv` (their own GPU lock). |
 | `window.outranks` / `window.idle` | Open a GPU window for an exclusive step: when it outranks the pending LLM work (proxy queue, running jobs, and direct clients' busy slots counted at `window.directPriority`), or when the LLM work was idle for `window.idleMinutes`. Never beside a foreign GPU lock holder; after a given-up window, wait `retryAfterMs`. |
 | `qwen.parallel` | The server's `--parallel` for its next start in a window: up when requests were often deferred, down after a memory ladder. |
 | `workflow.decision` | A decision step evaluates its rule on numbers read from JSON files; false ends the chain. |
 | `priority` | A runtime priority change. |
+
+#### The learned capacity (`concurrency`)
+
+Generation tokens per second decide the level, from the llama.cpp counters `tokens_predicted_total` and
+`tokens_predicted_seconds_total` (the momentary gauge reads 0 between decodes and is not used):
+
+- aggregate rate = Δ tokens / Δ wall seconds: what the whole server produces;
+- per-request rate = Δ tokens / Δ generation seconds: what one request sees.
+
+Rates are measured over windows of `sampleTicks` (8) ticks, 2 minutes. A window is a sample of its level when demand
+filled the level the whole window: requests queued in the proxy, or at least level − 1 running. The first window after
+a change only settles, and a window with no counted generation is no sample. The counters move when requests end.
+
+The samples go into a table, `<home>/control/capacity.json`, that survives restarts. There is one table for the
+server alone and one for when a GPU job shares the GPU. Each level keeps a moving average (EWMA, `alpha` 0.3) of both
+rates and a sample weight that halves every `halfLifeHours` (6). A level is known while its weight is at least
+`knownSamples` (2); below that it is stale. The table also remembers the peak it has seen.
+
+At the end of each window, in this order:
+
+1. A trial (a move made to measure a level) is judged after `trialSamples` (3) samples there. A move up is kept when
+   the aggregate rose by `raiseGain` (3%); a move down when it fell by less than `downTolerance` (2%). Otherwise
+   the level goes back.
+2. When the current level's aggregate is below 1 − `lowerMargin` (90%) of the best known level, move to that level
+   (up only when requests queue).
+3. With requests queued: try one level up when it is unexplored or stale; move up when it is known to be better by
+   `raiseGain`; every `probeEveryMinutes` (30) without a change, probe one level up.
+4. Try one level down when it is unexplored or stale. The lowest level that keeps the output wins: it gives each
+   request more speed.
+
+Memory rules come first (`memory.ladder`, `memory.lowGiB`). The level stays between `minLevel` (1) and the server's
+slots. `pworker status` shows the table: level, output tokens/s, per-request tokens/s, samples, and the best level.
 
 `pworker gpu-job plan` is a dry run: it prints every step, its effective priority, its need and the rule that would
 decide it now. `pworker gpu-job submit|list|show|cancel|decisions` manage the jobs.
