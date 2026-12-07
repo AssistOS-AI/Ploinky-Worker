@@ -455,7 +455,8 @@ function formatControlStatus(st) {
   if (!ups.length) lines.push('  (no upstream with work or server statistics)');
   for (const [name, u] of ups) {
     const srv = u.server ?? {};
-    lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued ${u.queued.byBand ? `${Object.entries(u.queued.byBand).map(([b, n]) => `${b} ${n}`).join(', ') || 'none'}${u.queued.best != null ? ` (highest ${u.queued.best})` : ''}` : `interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}`}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}`);
+    lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued ${u.queued.byBand ? `${Object.entries(u.queued.byBand).map(([b, n]) => `${b} ${n}`).join(', ') || 'none'}${u.queued.best != null ? ` (highest ${u.queued.best})` : ''}` : `interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}`}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}${u.lowCap != null ? `; work below ${u.lowBelow} capped at ${u.lowCap} slots` : ''}`);
+    if (u.headWait) lines.push(`    next in queue (priority ${u.headWait.level}) waits: ${u.headWait.reason}`);
     if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
     if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);
   }
@@ -478,6 +479,19 @@ function formatControlStatus(st) {
     if (h) lines.push(`  last tick ${new Date(h.t).toISOString()}: MemAvailable ${h.mem ?? '-'} GiB, disk free ${h.disk ?? '-'} GiB, GPU ${h.gpu ?? '-'}%, server ${h.healthy == null ? '-' : h.healthy ? 'healthy' : 'NOT healthy'}, slots busy ${h.slotsBusy ?? '-'}, deferred ${h.deferred ?? '-'}, proxy concurrency ${h.concurrency ?? '-'}`);
     const hist = sch.history.filter((x) => x.mem != null);
     if (hist.length > 1) lines.push(`  history (${hist.length} ticks): MemAvailable min ${Math.min(...hist.map((x) => x.mem))} GiB; GPU use ${hist.map((x) => x.gpu ?? '-').slice(-20).join(' ')}`);
+    const aggs = sch.history.slice(-20).map((x) => (x.agg == null ? '-' : Math.round(x.agg)));
+    if (aggs.some((x) => x !== '-')) lines.push(`  output (last ${aggs.length} ticks, tokens/s of the whole server): ${aggs.join(' ')}`);
+    const cap = sch.capacity;
+    if (cap) {
+      const fp = cap.fingerprint;
+      lines.push(`  capacity (learned since ${cap.since ?? '-'}${fp ? `; server ${fp.slots ?? '?'} slots, context ${fp.ctx ?? '?'}, ${fp.model ?? '?'}` : ''}): level ${cap.level ?? '-'} (${cap.mode})${cap.trial ? `, trying ${cap.trial.to} (from ${cap.trial.from}, ${cap.trial.kind}, ${cap.trial.samples} samples)` : ''}${cap.lowCap != null ? `, low work capped at ${cap.lowCap}` : ''}${cap.floor != null ? `, latency floor ${cap.floor} tokens/s per request` : ''}`);
+      for (const [mode, t] of Object.entries(cap.modes ?? {})) {
+        lines.push(`    ${mode}: best ${t.best ? `level ${t.best.level} at ${t.best.agg} tokens/s` : 'not known yet'}${t.peak ? `; peak seen ${t.peak.agg} at ${t.peak.level}` : ''}`);
+        lines.push(`      level  output tok/s  per request  samples`);
+        for (const e of t.levels) lines.push(`      ${String(e.level).padStart(5)}${e.level === t.best?.level ? '*' : ' '} ${String(e.agg).padStart(12)}  ${String(e.per ?? '-').padStart(11)}  ${String(e.samples).padStart(7)}${e.known ? '' : ' (stale)'}`);
+      }
+      if (cap.last) lines.push(`    last window: level ${cap.last.level}, ${cap.last.agg ?? '-'} tokens/s, ${cap.last.per ?? '-'} per request, ${cap.last.sample ? 'a sample' : cap.last.settled ? 'not saturated or nothing counted' : 'settling after a change'}`);
+    }
     for (const r of sch.running) lines.push(`  RUNNING ${r.id} ${r.name}/${r.step} (${r.mode}, ${r.priority}): ${r.progress ?? 'no progress line yet'}${r.fraction != null ? ` (${(r.fraction * 100).toFixed(1)}%)` : ''}; last progress ${r.lastProgressAt}; why: ${r.why}`);
     for (const q of sch.queue) lines.push(`  queued ${q.id} ${q.name}/${q.step} (${q.mode}, priority ${q.priority}${q.priorityWhy ? ` from ${q.priorityWhy}` : ''}, needs ${q.needGiB} GiB): ${q.why}`);
     for (const r of sch.recent.slice(0, 5)) lines.push(`  ${r.state} ${r.id} ${r.name}: ${r.why}`);
