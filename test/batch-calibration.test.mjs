@@ -51,7 +51,7 @@ test('calibration: the sweep stops where agreement breaks, the best agreeing siz
   const r = v.keys[key];
   assert.equal(r.chosen, 10, JSON.stringify(r.sizes) + JSON.stringify(v.decisions));
   assert.equal(r.sizes[20]?.qualifies, false, JSON.stringify(v, null, 1));
-  assert.match(r.sizes[20].why, /agreement 50% < 95%/);
+  assert.match(r.sizes[20].why, /agreement 50% of the baseline < 95%/);
   assert.match(r.sizes[40].why, /not tried: size 20 broke/);
   assert.equal(r.sizes[10].agreement, 1);
   assert.ok(r.sizes[10].itemsPerSlotSecond > r.sizes[5].itemsPerSlotSecond);
@@ -78,6 +78,29 @@ test('calibration: without a size that agrees, the choice is 1 (batching never t
   const r = Object.values(calibrator.view().keys)[0];
   assert.equal(r.chosen, 1);
   assert.equal(r.sizes[4].qualifies, false);
+});
+
+test('calibration by accuracy: items with an expected answer are scored per size; a size that disagrees with single answers but is as accurate qualifies', async () => {
+  // the batched answers differ from single answers (case) above size 5, but `compare` on a field where the truth is case-free...
+  // here: single answers are wrong for every third word, batches of 10 are always right: agreement is low, accuracy is higher.
+  const calibrator = createBatchCalibrator({});
+  const truth = (w) => w.toUpperCase();
+  const client = {
+    calls: [],
+    json: async (o) => { const list = JSON.parse(o.prompt.split('\n').at(-1)); return { ok: true, status: 200, ms: 1000 + 100 * list.length, json: { results: Object.fromEntries(list.map((x) => [x.id, { label: truth(x.input) }])) } }; },
+    chat: async (o) => { const w = o.prompt.split('\n').at(-1); const n = Number(w.slice(1)); return { ok: true, status: 200, ms: 1100, finish: 'stop', text: JSON.stringify({ label: n % 3 ? truth(w) : 'WRONG' }) }; },
+  };
+  const w = new Pworker({ client, config, home: tmp(), calibrator });
+  const task = phase({ calibrate: { sizes: [1, 10, 20], controlsPerSize: 10, minItems: 20, expected: 'gold', compare: ['label'], minScored: 10 } });
+  for (const x of words(150)) w.enqueue(task, { input: x, gold: truth(x) });
+  await w.flush(); await w.settle();
+  const r = Object.values(calibrator.view().keys)[0];
+  assert.equal(r.sizes[10].judgedBy, 'accuracy');
+  assert.equal(r.sizes[10].accuracy, 1);
+  assert.ok(r.sizes[1].accuracy < 0.8, JSON.stringify(r.sizes[1]));
+  assert.ok(r.sizes[10].agreement < 0.95);
+  assert.equal(r.chosen, 20, JSON.stringify(r.sizes));
+  assert.throws(() => validateTask(phase({ calibrate: { expected: 'a b' } })), /must name a state variable/);
 });
 
 test('calibration is opt-in and an explicit maxItems wins', async () => {
