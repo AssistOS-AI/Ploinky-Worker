@@ -192,7 +192,8 @@ test('proxy: a job\'s priority class orders its requests; interactive and normal
     const c = t.post({ model: 'm', messages: [{ role: 'user', content: 'check' }] }, { 'x-pworker-priority': 'interactive' });
     await until(async () => (await t.client.control.status()).upstreams.qwen.queued.background === 1);
     const q = (await t.client.control.status()).upstreams.qwen.queued;
-    assert.deepEqual(q, { interactive: 1, normal: 1, background: 1 });
+    assert.deepEqual({ interactive: q.interactive, normal: q.normal, background: q.background }, { interactive: 1, normal: 1, background: 1 });
+    assert.deepEqual(q.byBand, { interactive: 1, normal: 1, background: 1 }); assert.equal(q.best, 100);
     const pos = (await t.client.control.job(bg.id)).queue.qwen;
     assert.equal(pos.position, 3, 'the background request is third in the queue');
     t.llama.release();

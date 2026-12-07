@@ -57,7 +57,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', '_execute-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', 'priority', '_execute-batch']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -449,12 +449,13 @@ async function interactive(currentWorkingDirectory) {
 const fmtNum = (n) => (n == null ? '-' : Number(n).toLocaleString('en-US'));
 function formatControlStatus(st) {
   const lines = [`Ploinky Workers control status at ${st.at}`, ''];
+  if (st.priorities?.file) lines.push(`Priorities: ${st.priorities.file}${st.priorities.error ? ` (NOT USED, the last good version stays: ${st.priorities.error})` : ''}`, '');
   lines.push('Upstreams');
   const ups = Object.entries(st.upstreams);
   if (!ups.length) lines.push('  (no upstream with work or server statistics)');
   for (const [name, u] of ups) {
     const srv = u.server ?? {};
-    lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}`);
+    lines.push(`  ${name}: ${u.slotsBusy}/${u.maxConcurrent} slots busy in this proxy (background reserve ${u.backgroundReserve}); queued ${u.queued.byBand ? `${Object.entries(u.queued.byBand).map(([b, n]) => `${b} ${n}`).join(', ') || 'none'}${u.queued.best != null ? ` (highest ${u.queued.best})` : ''}` : `interactive ${u.queued.interactive}, normal ${u.queued.normal}, background ${u.queued.background}`}; held ${u.held}${u.holds.length ? ` (${u.holds.join(', ')})` : ''}${u.pausedUntil ? `; paused until ${u.pausedUntil} after a 429` : ''}`);
     if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
     if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);
   }
@@ -463,7 +464,7 @@ function formatControlStatus(st) {
   for (const j of st.jobs) {
     const p = j.progress, r = j.rates, s = j.stats;
     const queue = Object.entries(j.queue ?? {}).map(([u, q]) => `${u}: ${q.active} running, ${q.queued} queued${q.position ? ` (first at position ${q.position})` : ''}`).join('; ');
-    lines.push(`  ${j.id} ${j.state.toUpperCase()} ${j.priority} ${j.name} [${j.kind}]${j.pausedBy?.length ? ` paused by ${j.pausedBy.join(', ')}` : ''}`);
+    lines.push(`  ${j.id} ${j.state.toUpperCase()} priority ${j.level ?? j.priority} ${j.name} [${j.kind}]${j.pausedBy?.length ? ` paused by ${j.pausedBy.join(', ')}` : ''}`);
     lines.push(`    progress ${fmtNum(p.done)}${p.total != null ? `/${fmtNum(p.total)}` : ''} done, ${fmtNum(p.failed)} failed; rate ${r.rowsPerMin ?? '-'} rows/min, ${r.outTokensPerSec ?? '-'} output tokens/s`);
     lines.push(`    requests ${fmtNum(s.requests)} (${fmtNum(s.cacheHits)} cache hits, ${fmtNum(s.errors)} errors), tokens in ${fmtNum(s.inTokens)} out ${fmtNum(s.outTokens)}${s.usd ? `, $${s.usd.toFixed(4)}` : ''}${j.held ? `; ${j.held} requests held: ${j.heldReason}` : ''}${queue ? `; ${queue}` : ''}`);
     if (s.lastError) lines.push(`    last error ${s.lastErrorAt}: ${s.lastError.slice(0, 160)}`);
@@ -478,7 +479,7 @@ function formatControlStatus(st) {
     const hist = sch.history.filter((x) => x.mem != null);
     if (hist.length > 1) lines.push(`  history (${hist.length} ticks): MemAvailable min ${Math.min(...hist.map((x) => x.mem))} GiB; GPU use ${hist.map((x) => x.gpu ?? '-').slice(-20).join(' ')}`);
     for (const r of sch.running) lines.push(`  RUNNING ${r.id} ${r.name}/${r.step} (${r.mode}, ${r.priority}): ${r.progress ?? 'no progress line yet'}${r.fraction != null ? ` (${(r.fraction * 100).toFixed(1)}%)` : ''}; last progress ${r.lastProgressAt}; why: ${r.why}`);
-    for (const q of sch.queue) lines.push(`  queued ${q.id} ${q.name}/${q.step} (${q.mode}, ${q.priority}, needs ${q.needGiB} GiB): ${q.why}`);
+    for (const q of sch.queue) lines.push(`  queued ${q.id} ${q.name}/${q.step} (${q.mode}, priority ${q.priority}${q.priorityWhy ? ` from ${q.priorityWhy}` : ''}, needs ${q.needGiB} GiB): ${q.why}`);
     for (const r of sch.recent.slice(0, 5)) lines.push(`  ${r.state} ${r.id} ${r.name}: ${r.why}`);
     lines.push('  decisions:');
     for (const d of sch.decisions.slice(-12)) lines.push(`    ${d.at} [${d.rule}] ${d.action}: ${d.reason}`);
@@ -499,7 +500,7 @@ async function controlStatus() {
   const st = await client().control.status();
   if (args.includes('--json')) json(st); else process.stdout.write(formatControlStatus(st));
 }
-const JOB_USAGE = 'Usage: pworker job submit TASK.md|TASK.json --purpose P [--priority interactive|normal|background] [--rows ROWS.jsonl | --input JSON] [--cwd DIR] [--parallel N] [--name NAME] [--upstream NAME[,NAME]] [--paused]\n' +
+const JOB_USAGE = 'Usage: pworker job submit TASK.md|TASK.json --purpose P [--priority 1-100|background|low|normal|high|interactive] [--rows ROWS.jsonl | --input JSON] [--cwd DIR] [--parallel N] [--name NAME] [--upstream NAME[,NAME]] [--paused]\n' +
   '       pworker job register --purpose P [--priority C] [--name NAME] [--upstream NAME[,NAME]] [--total N]\n' +
   '       pworker job list [--all] | show ID | results ID [--limit N] | pause ID | resume ID | cancel ID\n' +
   '       pworker job progress ID [--done N] [--failed N] [--total N] [--note TEXT] | finish ID [--failed TEXT]';
@@ -611,6 +612,16 @@ async function waitCommand() {
     if (Date.now() >= deadline) { console.log(JSON.stringify({ id: o.id, type: o.type, state: o.state, timeout: true })); process.exitCode = 4; return; }
   }
 }
+// `pworker priority ID 1-100|class [--by NAME]`: a runtime change of a job's or a GPU job's priority; the next start decision uses it.
+async function priorityCommand() {
+  const [, id, value] = args;
+  if (!id || !value) { console.error('Usage: pworker priority JOB-or-GPU-ID 1-100|background|low|normal|high|interactive [--by NAME]'); process.exitCode = 1; return; }
+  const r = await client().request(`/v1/control/priority/${encodeURIComponent(id)}`, { body: { priority: value, by: option('by', process.env.USER ? `cli:${process.env.USER}` : 'cli') } });
+  const j = await r.json();
+  if (!r.ok) { console.error(j.error?.message ?? `status ${r.status}`); process.exitCode = 1; return; }
+  const last = j.log?.at(-1);
+  console.log(`${id}: priority ${last?.from ?? '?'} -> ${last?.to ?? j.priority} (by ${last?.by ?? '?'} at ${last?.at ?? '?'})`);
+}
 async function eventsCommand() {
   const since = option('since', '1h');
   const rel = /^(\d+)([mhd])$/.exec(since);
@@ -639,6 +650,7 @@ async function main() {
   if (command === 'gpu-job') return gpuJobCommand();
   if (command === 'wait') return waitCommand();
   if (command === 'events') return eventsCommand();
+  if (command === 'priority') return priorityCommand();
   if (command === '--status' || command === 'status') {
     const store = jobStore(home);
     const found = args[1] ? publicJob(store.view(args[1])) : store.list().map(publicJob);

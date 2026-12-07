@@ -217,6 +217,33 @@ test('window.outranks and window.idle: an exclusive step opens a GPU window by r
   } finally { r.close(); }
 });
 
+test('priority: numbers decide window.outranks; a runtime change is logged and used at the next tick; aging stays below the next band', async () => {
+  const r = rig({ config: { window: { idleMinutes: 1e6 } } });
+  try {
+    const judge = r.control.create({ purpose: 'sop:judge', priority: 60, upstreams: ['qwen'] });
+    const train = r.s.submit({ name: 'train', priority: 60, mode: 'exclusive', command: 'true', cwd: r.home });
+    await r.ticks(1);
+    assert.equal(r.win.opened.length, 0, 'equal priority does not outrank');
+    assert.match(r.s.get(train.id).why, /60 \(normal\)/);
+    // Aging: hours of waiting raise 60 at most to 79; that is above 60, so it would win. Here a background job ages to 39 at most.
+    const bg = r.s.submit({ name: 'bg', priority: 'background', mode: 'exclusive', command: 'true', cwd: r.home });
+    r.s.cancel(train.id);
+    await r.ticks(4 * 60 * 4); // four hours
+    assert.equal(r.win.opened.length, 0, 'aged background (39) never outranks normal LLM work (60)');
+    assert.equal(r.s.status().queue.find((q) => q.id === bg.id).priority, 39);
+    r.s.setPriority(bg.id, 'high', { by: 'coordinator' });
+    assert.deepEqual(r.s.get(bg.id).priorityLog.map((e) => [e.from, e.to, e.by]), [[20, 80, 'coordinator']]);
+    await r.ticks(1);
+    assert.equal(r.win.opened.length, 1, 'the next tick uses the new priority');
+    assert.ok(r.rules().includes('priority'));
+    await r.waitState(bg.id, ['done']);
+    const ev = fs.readFileSync(path.join(r.home, 'control', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(ev.some((e) => e.type === 'priority' && e.id === bg.id && e.to === 80));
+    assert.ok(ev.some((e) => e.type === 'gpu-job' && e.id === bg.id && e.state === 'done'));
+    r.control.finish(judge.id);
+  } finally { r.close(); }
+});
+
 test('qwen.parallel: the slot count for the next start rises after much deferral and falls after a memory ladder', async () => {
   const r = rig({ config: { qwen: { maxParallel: 24 } } });
   try {
