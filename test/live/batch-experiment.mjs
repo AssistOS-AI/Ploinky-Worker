@@ -6,13 +6,13 @@
 // single answers, and accuracy against the dataset's labels. Opt-in, not part of `npm test`; it calls a real model.
 //
 //   node test/live/batch-experiment.mjs --data <dir of training CSVs> --out <result.json> [--url http://127.0.0.1:18080/u/qwen]
-//        [--items 48] [--sizes 1,4,8,16] [--repeat 16] [--parallel 4] [--priority normal] [--model qwen4-35b-a3b] [--seed 7]
+//        [--items 48] [--sizes 1,4,8,16] [--format json|lines] [--repeat 16] [--parallel 4] [--priority normal] [--model qwen4-35b-a3b] [--seed 7]
 //
 // CSV rows: text,sop,... where sop is a syntax circuit; the label is the form and the verb of its first `syntax.clause` line.
 // Use training-side data only, never an eval/ folder.
 import fs from 'node:fs';
 import path from 'node:path';
-import { combinedMessages, parseCombined, answerValue, agree } from '../../lib/item-batch.mjs';
+import { combinedMessages, parseBatch, answerValue, agree } from '../../lib/item-batch.mjs';
 
 const args = process.argv.slice(2), opt = {};
 for (let i = 0; i < args.length; i++) if (args[i].startsWith('--')) opt[args[i].slice(2)] = args[++i];
@@ -20,7 +20,7 @@ if (!opt.data || !opt.out) { console.error('usage: batch-experiment.mjs --data D
 if (/(^|\/)eval(\/|$)/.test(path.resolve(opt.data))) { console.error('refused: an eval/ folder'); process.exit(2); }
 const url = (opt.url ?? 'http://127.0.0.1:18080/u/qwen').replace(/\/+$/, '') + '/v1/chat/completions';
 const N = Number(opt.items ?? 48), SIZES = (opt.sizes ?? '1,4,8,16').split(',').map(Number), REPEAT = Number(opt.repeat ?? 16), PAR = Number(opt.parallel ?? 4);
-const MODEL = opt.model ?? 'qwen4-35b-a3b';
+const MODEL = opt.model ?? 'qwen4-35b-a3b', FORMAT = opt.format ?? 'json';
 let seed = Number(opt.seed ?? 7);
 const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
 const shuffle = (a) => a.map((x) => [rand(), x]).sort((p, q) => p[0] - q[0]).map((x) => x[1]);
@@ -77,9 +77,12 @@ async function group(s, members) {
     st.last = Date.now();
     return;
   }
-  const r = await call(combinedMessages([{ role: 'system', content: INSTRUCTIONS }], members.map((m) => ({ id: m.id, input: m.text }))), 60 * members.length + 64);
+  const wire = FORMAT === 'lines' ? members.map((m, k) => ({ id: String(k + 1), input: m.text, m })) : members.map((m) => ({ id: m.id, input: m.text, m }));
+  const r = await call(combinedMessages([{ role: 'system', content: INSTRUCTIONS }], wire, FORMAT), 60 * members.length + 64);
   st.requests++; st.seconds += r.seconds; st.promptTokens += r.usage?.prompt_tokens ?? 0; st.outTokens += r.usage?.completion_tokens ?? 0;
-  const p = r.ok ? parseCombined(r.content, members.map((m) => m.id), r.finish) : { problem: `status ${r.status}`, results: new Map(), missing: members.map((m) => m.id) };
+  const byWire = new Map(wire.map((w) => [w.id, w.m.id]));
+  const q = r.ok ? parseBatch(FORMAT, r.content, wire.map((w) => w.id), r.finish) : { problem: `status ${r.status}`, results: new Map(), missing: wire.map((w) => w.id) };
+  const p = { problem: q.problem, results: new Map([...q.results].map(([id, v]) => [byWire.get(id), v])), missing: q.missing.map((id) => byWire.get(id)) };
   if (p.problem) { st.splits++; const h = Math.ceil(members.length / 2); await Promise.all([group(s, members.slice(0, h)), group(s, members.slice(h))]); return; }
   for (const [id, v] of p.results) { answers[s].set(id, v); st.items++; }
   if (p.missing.length) { st.splits++; await group(s, members.filter((m) => p.missing.includes(m.id))); }
@@ -98,7 +101,7 @@ const wallSeconds = (Date.now() - started) / 1000;
 const single = answers[SIZES[0]];
 const correct = (v, it) => v && typeof v === 'object' && v.form === it.label.form && (it.label.form === 'fragment' || String(v.verb ?? '').toLowerCase() === String(it.label.verb ?? '').toLowerCase());
 const baseline = repeatItems.filter((it) => again.has(it.id) && single.has(it.id));
-const out = { at: new Date().toISOString(), url, model: MODEL, items: items.length, parallel: PAR, wallSeconds,
+const out = { at: new Date().toISOString(), url, model: MODEL, format: FORMAT, items: items.length, parallel: PAR, wallSeconds,
   baselineSelfAgreement: baseline.length ? baseline.filter((it) => agree(again.get(it.id), single.get(it.id), ['form', 'verb'])).length / baseline.length : null, baselineN: baseline.length, sizes: {} };
 for (const s of SIZES) {
   const st = stat[s], a = answers[s];
