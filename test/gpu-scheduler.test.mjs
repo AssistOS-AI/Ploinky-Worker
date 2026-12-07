@@ -30,7 +30,8 @@ function rig({ config = {}, holders = [], home = tmp('sched'), maxConcurrent = 1
   const m = { memAvailableGiB: 80, diskFreeGiB: 500, gpuUtil: 10, serverHealthy: true, slots: { total: 16, busy: 2 }, metrics: { requestsDeferred: 0, predictedTokensPerSecond: 12 } };
   const launcher = path.join(home, 'gpu-run.sh');
   fs.writeFileSync(launcher, '#!/usr/bin/env bash\necho "launcher $*" >&2\nexec "$@"\n', { mode: 0o755 });
-  const s = createGpuScheduler({ config: { tickMs: 1e9, ...config }, home, control, limiter: () => limiter, gpuWindow: win, launcher: [launcher], now: () => clock.t,
+  // the calibration of concurrency (concurrency.calibrate) is off unless a test asks for it
+  const s = createGpuScheduler({ config: { tickMs: 1e9, ...config, concurrency: { calibrate: { enabled: false }, ...config.concurrency } }, home, control, limiter: () => limiter, gpuWindow: win, launcher: [launcher], now: () => clock.t,
     sense: async () => ({ t: clock.t, ...structuredClone(m) }), lockHoldersImpl: () => holders, kill: (pid, sig) => process.kill(pid, sig) });
   return { home, control, limiter, commands, clock, win, m, s, holders,
     rules: () => s.decisions().map((d) => d.rule),
@@ -459,4 +460,49 @@ test('job kinds and workflows: declared in Markdown, parameters checked and quot
     const c1 = instantiate(cpu, { command: 'echo hi', memGiB: 24 });
     assert.equal(c1.memGiB, 24); assert.equal(c1.stallTimeoutMs, 120 * 60_000); assert.equal(c1.command, "bash -ec 'echo hi'");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('concurrency.calibrate: a big queue and an empty table: levels 16, 12, 8 are held and measured, then the best is kept', async () => {
+  const r = rig({ maxConcurrent: 16, config: { concurrency: { probeEveryMinutes: 1e6, calibrate: { minQueued: 20 } } } });
+  // output peaks at 12: 16 -> 240, 12 -> 300, 8 -> 200 tokens/s
+  const curve = (L) => ({ 16: 240, 12: 300, 8: 200 })[L] ?? 20 * L;
+  r.m.metrics.promptTokensTotal = 0;
+  const sim = simulate(r, curve);
+  try {
+    for (let i = 0; i < 60; i++) { r.m.metrics.promptTokensTotal += 1700 * 15; await sim.ticks(1); }
+    const acts = capRules(r).filter((d) => d.rule === 'concurrency.calibrate').map((d) => d.action);
+    assert.deepEqual(acts.slice(0, 1), ['start: levels 16, 12, 8, 2 min each']);
+    assert.ok(acts.includes('measured level 16') && acts.includes('measured level 12') && acts.includes('measured level 8'), acts.join(', '));
+    assert.ok(acts.includes('done: level 12'), acts.join(', '));
+    assert.equal(capRules(r).find((d) => d.action === 'done: level 12').level, 12);
+    const cap = r.s.status().capacity;
+    assert.equal(cap.modes.alone.best.level, 12);
+    assert.equal(cap.modes.alone.calibrations.at(-1).chosen, 12);
+    assert.equal(cap.modes.alone.calibrations.at(-1).results[0].promptPerSec, 1700);
+    assert.equal(cap.modes.alone.levels.filter((e) => e.known).length, 3, 'each measured level is known');
+    assert.match(capRules(r).find((d) => d.action === 'measured level 12').reason, /300 output tokens\/s/);
+    // not again: the table now knows enough levels
+    await sim.ticks(40);
+    assert.equal(capRules(r).filter((d) => d.action.startsWith('start:')).length, 1);
+    await sim.end();
+  } finally { r.close(); }
+});
+
+test('concurrency.calibrate: urgent work waiting while a lower level is held ends it and restores the level; a small queue never starts it', async () => {
+  const r = rig({ maxConcurrent: 16, config: { concurrency: { probeEveryMinutes: 1e6, calibrate: { minQueued: 20 } } } });
+  const sim = simulate(r, (L) => 20 * L);
+  try {
+    for (let i = 0; i < 30 && r.limiter.maxConcurrent !== 12; i++) await sim.ticks(1); // level 16 measured, now at 12
+    assert.equal(r.limiter.maxConcurrent, 12);
+    r.limiter.schedule(() => new Promise(() => {}), { level: 90 }, 0).catch(() => {});
+    r.limiter.policy = { levelOf: (j) => j.meta?.level ?? 20, aged: (l) => l, cap: (l, max) => max, isBackground: () => false };
+    await sim.ticks(1);
+    const last = capRules(r).filter((d) => d.rule === 'concurrency.calibrate').map((d) => d.action);
+    assert.ok(last.includes('abandoned') && last.includes('back to 16'), last.join(', '));
+    assert.equal(r.limiter.maxConcurrent, 16);
+    await sim.end();
+  } finally { r.close(); }
+  const r2 = rig({ maxConcurrent: 16, config: { concurrency: { probeEveryMinutes: 1e6, calibrate: { minQueued: 100 } } } });
+  const sim2 = simulate(r2, (L) => 20 * L);
+  try { await sim2.ticks(30); assert.ok(!capRules(r2).some((d) => d.rule === 'concurrency.calibrate')); await sim2.end(); } finally { r2.close(); }
 });
