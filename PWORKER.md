@@ -123,6 +123,92 @@ This batching mode combines prompts; it does not use a provider's asynchronous B
 
 Example: `{ tier: 'small', template: 'Classify this text: ${input}', batch: true, code: 'this.end(result)' }`.
 
+### Validating answers and calibrating the batch size
+
+A batched phase may declare how its answers are checked (`validate`) and how pworker chooses its batch size (`calibrate`). Both are
+generic: pworker never reads the content of an answer except through the phase's own `validate` code, `compare` fields and
+`expected` answers. No model is used to judge.
+
+**`validate`**: JavaScript statements, run in the sandbox once per response for all its answers.
+
+- `result` is one item's answer: its JSON value when it is JSON, else its text. This holds for batched and single answers alike.
+- `this` is a copy of the item's task state; changes are discarded.
+- A valid answer: return nothing or `true`.
+- An invalid answer: return `false`, return a reason string, or call `this.invalid(reason)`. A throw also counts as invalid.
+
+Every answer is validated, in every run, calibrated or not:
+
+- Invalid or missing answers of a group are asked again in a smaller group; when no answer of a group was usable, the group is split
+  in halves.
+- An invalid single answer is asked once more with the cache off; still invalid, the task fails with `Invalid answer: <reason>`.
+
+**`calibrate`**: a JSON object. Calibration is opt-in: a phase with a `calibrate` block (`enabled` defaults to true there), or every
+batched phase when the configuration sets `batchCalibration.enabled: true`. An explicit `batching.<tier>.maxItems` always wins: such
+a phase is not calibrated.
+
+| Key | Meaning (default) |
+| --- | --- |
+| `sizes` | The ladder of batch sizes (1, 5, 10, 20, 30, 50, 75, 100), cut to what the context and `maxInputChars` allow and to sizes the waiting items can fill twice |
+| `tolerance` | Agreement with single answers a size needs (0.95) |
+| `relative` | Agreement measured against how often single answers agree with themselves (true) |
+| `expected` | A state variable holding the item's known answer; items that carry one are scored for accuracy per size |
+| `accuracyMargin` | A size qualifies by accuracy when it is at least size 1's accuracy minus this (0.03) |
+| `minScored` | Scored items a size (and size 1) needs before accuracy decides instead of agreement (10) |
+| `compare` | The top-level answer fields that must agree, e.g. `["verdict"]` (the whole answer) |
+| `controlsPerSize` | Items of each size also asked alone during the calibration (12) |
+| `controlShare` | After the choice, the share of batched items also asked alone as audits (0.02) |
+| `format` | `json`: the `{"results": {"<id>": answer}}` envelope; `lines`: one line per request, `<id> <answer>`, ids 1..n (json) |
+| `minItems` | Items that must be waiting before a calibration starts (32) |
+| `minutes` | The time budget of one calibration (10) |
+| `maxInvalidRate`, `maxSplitRate` | Above these, a size breaks (0.1, 0.2) |
+| `recheckHours` | A result older than this is calibrated again when enough items wait (6) |
+
+How a calibration runs:
+
+1. It starts when `minItems` items of the phase wait and the phase has no fresh result. The other items are held until it chooses.
+2. It climbs the ladder. Size 1 and the first size start together; each larger size starts when the size below it has all its
+   answers and did not break. Each size gets 2 requests and its controls; size 1 also asks a few answers twice (the baseline: how
+   stable single answers are).
+3. Per size it measures:
+   - throughput: items per slot-second, the items of a request divided by its seconds;
+   - the split rate: unusable combined answers;
+   - the invalid or missing rate;
+   - agreement of the controls with their batched answers;
+   - accuracy against `expected`, when items carry one.
+4. A size breaks, and the climb stops there, when its accuracy is below size 1's by more than `accuracyMargin` (with `minScored`
+   scored items), or its agreement is below `tolerance` (without enough scored items), or its split or invalid rate is too high.
+5. The choice is the best throughput among the sizes that qualify. Sizes within 3% of it count as equal, and the largest of them wins.
+   Size 1 always qualifies, so batching never trades answers for speed.
+
+After the choice:
+
+- Every `1/controlShare`-th batched item is also asked alone (an audit).
+- When audit agreement or accuracy falls below the bar, or more than `maxInvalidRate` of the answers are invalid or missing, the size
+  drops to the next smaller qualifying size, and the phase is calibrated again at the next chance (rule `batch.audit`).
+
+Results persist in `<home>/control/batch-sizes.json`, one entry per phase name, a signature of its instructions, `validate`, format
+and `compare`, and the tier's model. Decisions are logged as `batch.calibrate` and `batch.audit` (also in `control/decisions.jsonl`).
+`pworker status` shows, per phase: the chosen size, the table of sizes tried (items per slot-second, agreement, accuracy, invalid and
+split rates), and why each size qualified or broke.
+
+In Markdown, the two are fenced sections:
+
+````markdown
+### validate
+
+```js
+if (!['accept', 'reject'].includes(result?.verdict)) return 'verdict must be accept or reject';
+```
+
+### calibrate
+
+```json
+{"sizes": [1, 10, 20, 30, 50, 100], "compare": ["verdict"], "expected": "gold", "format": "lines", "minutes": 8}
+```
+````
+
+What a first measurement on the local Qwen showed is in [the batching experiment](docs/batch-experiment-2026-12-07.md).
+
 ## Local model engine
 
 `lib/local-llm` is an engine that runs one open-weight model at a time through on-demand runner processes (llama.cpp and its CPU and Vulkan builds, ik_llama.cpp, Ollama, vLLM, TabbyAPI, LM Studio). It is a library for programs that embed it. `pworker serve` hosts one engine per home on Linux and on macOS through `lib/local-llm-host` ([DS008](docs/specs/DS008-standalone-host.md)): the home is owned by one process, runners listen on Unix sockets under `<home>/r`, and a runner an earlier process left behind is ended when the next one starts. On macOS the profile is fixed by the architecture: Apple Silicon runs the Metal build of llama.cpp (`pworker models runner install llama.cpp`, profile `metal`), an Intel Mac the CPU build (`llama.cpp-cpu`; not yet run on hardware). The other runners are not offered there, and the host refuses a home or engine directory that is a link, not yours, or writable by others. The Metal inference smoke ran on an Apple M1 on 2026-10-19 (`qwen2.5-0.5b-instruct-q4_k_m`, under hardware caps); the Metal constants are still provisional: that run's estimate was about three times the measured memory. The seed model `qwen3-0.6b` is a small first check on any of these machines. The provider `local-llm` (in the default configuration, in no tier) and the `pworker models` commands use it: `pworker models runner install llama.cpp-cpu`, then `pworker models run qwen2.5-0.5b-instruct-q4_k_m`, then a tier entry `{ "upstream": "local-llm", "model": "qwen2.5-0.5b-instruct-q4_k_m" }`. `pworker models status` says what runs and why the engine is unavailable when it is; `pworker models hf-token` stores a Hugging Face token (`keys/huggingface.env`, mode 0600, read from hidden input or stdin). A request never downloads weights or installs a runner; with `localLlm.onDemand.enabled` it may start a model whose weights and runner are already there. It keeps the code style of its origin (see [DS006](docs/specs/DS006-engine-coding-style.md)) and is specified in [docs/specs](docs/specs/matrix.md).
@@ -254,6 +340,7 @@ for the format. The rules:
 | P2 deadline | A workflow whose deadline is within `urgentHours` gets +20 (at most 100). |
 | P3 aging | Waiting work gains `aging.step` per `aging.everyMinutes`, capped below the next band (20 stays at or under 39). |
 | P4 order | Higher effective priority first; equal: the one waiting longer. Queued requests of a job take the job's priority at each start, so a runtime change re-ranks them at once. |
+| P4b fair share | Among queued requests of the head's base priority (before aging), the next to start is the one whose purpose (`x-pworker-purpose`) runs the fewest requests, divided by its weight (`limits.fairWeights`, default 1); equal: the oldest. Every purpose of one priority progresses. `limits.fairShare: false` turns it off. `pworker status` shows each purpose's running and queued requests, starts of the last 10 minutes and its share. |
 | P5 slots | A request starts only while the upstream's busy slots stay under the cap of its priority (`slots`: `{min, share \| slots \| "free"}`); a lower priority never gets a larger cap. |
 | P6 background | Below `backgroundBelow`: only the background share of rate limits, never a fallback because of a wait, paused first under memory pressure. |
 | P7 GPU window | An exclusive GPU step stops the server only when it outranks the pending LLM work, or that work was idle long enough. |
@@ -307,6 +394,7 @@ continues the chain.
 | `concurrency` | The proxy's concurrency to the server (its level), learned from the server's output (see below). Memory first: MemAvailable < `memory.lowGiB` lowers it by `concurrency.step`. |
 | `concurrency.lowcap` | Work of priority ≥ `priorityFrom` (60) waits or runs and the per-request rate is below `latencyFraction` (0.5) × the best learned per-request rate: work below `priorityFrom` is capped first, `lowStep` (2) slots fewer per window, down to `minLowSlots` (1). Without such work the cap rises by `lowStep` per window and goes away. |
 | `concurrency.latency` | The same, with the low work already at its minimum and work of priority ≥ `latencyCutFrom` (80) present: the level is lowered by 1. One priority alone (a batch of normal requests) never trades the server's output for its own latency. |
+| `concurrency.calibrate` | A big workload (at least `calibrate.minQueued`, 24, requests queued) and a learned table that knows fewer than `minKnownLevels` (2) levels, and no calibration in `everyHours` (24): hold each level of `calibrate.levels` (16, 12, 8; cut to the server's slots and at least `calibrate.minLevel`, 4) for `minutesPerLevel` (2) minutes, after `settleTicks` for running requests above the level to end (nothing is cancelled). Each level's output tokens/s, per-request tokens/s, prompt tokens/s and requests per minute per purpose are logged and stored in the table as known; then the lowest level within `downTolerance` of the best output is kept. Work of priority >= `latencyCutFrom` waiting while a level below the starting one is held, demand falling below the level, a GPU window, memory pressure or a counter reset end it early and restore the level. |
 | `capacity.reset` / `capacity.restore` | The server's slots, context per slot or model changed: the learned table starts empty. At the first measurement after a start: the level is set to the best known one. |
 | `admit.disk` | Nothing starts while disk free < `disk.minFreeGiB`. |
 | `admit.shared` / `admit.cpu` | Start when MemAvailable − need ≥ `memory.marginGiB` (shared: and no exclusive step runs). Shared steps get `sharedEnv` (their own GPU lock). |
@@ -345,7 +433,12 @@ At the end of each window, in this order:
    request more speed.
 
 Memory rules come first (`memory.ladder`, `memory.lowGiB`). The level stays between `minLevel` (1) and the server's
-slots. `pworker status` shows the table: level, output tokens/s, per-request tokens/s, samples, and the best level.
+slots. `pworker status` shows the table: level, output tokens/s, per-request tokens/s, samples, and the best level, and the last
+calibration (`concurrency.calibrate`) with its numbers per level.
+
+Before these rules learn anything, a big workload starts a calibration (`concurrency.calibrate` above): a few minutes at levels 16,
+12 and 8 fill the table at once, where the one-level trials would need an hour. Set `scheduler.concurrency.calibrate.enabled: false`
+to turn it off.
 
 `pworker gpu-job plan` is a dry run: it prints every step, its effective priority, its need and the rule that would
 decide it now. `pworker gpu-job submit|list|show|cancel|decisions` manage the jobs.
@@ -395,7 +488,7 @@ One explicit `flush` can execute **batched model phase → individual local phas
 
 ## Markdown task declarations
 
-Markdown (`.md` or `.markdown`) is an alternative source format for the same validated phase map. It does not execute while loading. Use `## phaseName`, subheadings `### tier`, `### batch`, `### next` with a single value below each, and fenced sections `### template`, `### code`, optionally `### request` (JSON for rare per-phase overrides) and `### host` (JSON `{op, args}`: an allow-listed host operation, see the control plane). An optional single `# Title` precedes the phases; text between the title and the first phase is a description for people and is ignored. Other text, unknown fields, duplicate phases/fields and unclosed fences are rejected.
+Markdown (`.md` or `.markdown`) is an alternative source format for the same validated phase map. It does not execute while loading. Use `## phaseName`, subheadings `### tier`, `### batch`, `### next` with a single value below each, and fenced sections `### template`, `### code`, optionally `### request` (JSON for rare per-phase overrides), `### validate` (js: the check of each answer) and `### calibrate` (JSON: the batch-size calibration; see [Validating answers and calibrating the batch size](#validating-answers-and-calibrating-the-batch-size)) and `### host` (JSON `{op, args}`: an allow-listed host operation, see the control plane). An optional single `# Title` precedes the phases; text between the title and the first phase is a description for people and is ignored. Other text, unknown fields, duplicate phases/fields and unclosed fences are rejected.
 
 ````markdown
 # Transform and finish
