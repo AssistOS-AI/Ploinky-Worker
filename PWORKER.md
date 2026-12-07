@@ -202,6 +202,135 @@ An upstream with a `start` block (see the `local`, `localsuper` and `localnano` 
 
 The server starts in the proxy's `baseDir` (relative paths in `start` resolve there) with the proxy's environment. The engine's out-of-memory marking is off for these servers (`oomScoreAdj: null`). A graceful proxy shutdown stops the servers it manages; a proxy that is killed leaves them running.
 
+## Control plane: jobs, priorities and GPU scheduling
+
+A proxy can be the single scheduler of a machine's local-LLM and GPU work. Clients only submit work and ask for its
+status. Pausing clients with signals, scripts that chain GPU phases, and caches or ledgers kept by each client are
+replaced by the pieces below. All state lives under the home (`<home>/control/`) and survives a proxy restart.
+
+### Safety switch
+
+With `"neverStartModels": true`, the proxy never starts or loads a model by itself:
+
+- `start` blocks of upstreams are dropped;
+- the `local-llm` provider is removed;
+- `models start` is refused.
+
+The model server is then started and stopped only by the commands of `gpuWindow` (the owner's scripts).
+
+### Jobs
+
+A job is a named piece of long work with a purpose and a priority.
+
+| Kind | What it is |
+| --- | --- |
+| `external` | A program registers it (`pworker job register`, `POST /v1/control/jobs`) and sends `x-pworker-job: <id>` with each request. |
+| `workflow` | The proxy runs a task (phase map) over the rows of an input file and keeps one result per row. |
+
+- `pworker job pause|resume|cancel ID`. A pause holds new requests in the proxy; requests already sent finish.
+  A cancelled job's waiting requests get 409 `job_cancelled`.
+- `pworker job progress ID --done N --total M` and `pworker job show ID`.
+- `pworker wait ID [--timeout S]` blocks until a job (`job-…`), a GPU job or chain (`gpu-…`) or a GPU window
+  (`gw-…`) ends. It uses one long poll a minute and prints nothing while it waits. Exit codes: 0 done,
+  1 failed, 2 cancelled, 3 stalled, 4 timeout, 6 unknown id or no proxy.
+- `pworker events --since 1h|ISO` lists what finished, failed, stalled, was cancelled or changed priority. It reads
+  `<home>/control/events.jsonl`.
+- `pworker status [--json]` (`GET /v1/control/status`) shows:
+  - per upstream: the proxy's queue by priority band, held requests, and the server's own `/slots` and
+    `/metrics` (busy slots, deferred requests, tokens per second) for upstreams with `serverStats: true`;
+  - per job: progress, rate, tokens and cost;
+  - the GPU scheduler, the GPU window, and the cost of paid upstreams per purpose over 24 hours.
+
+### Priorities
+
+Every request and job has a priority from 1 to 100; higher goes first. The class names are bands: background 20,
+low 40, normal 60, high 80, interactive 100. They are declared in one priorities file (`config.priorities`: Markdown
+with one JSON block, read again when it changes; a broken edit keeps the last good one). See `lib/priorities.mjs`
+for the format. The rules:
+
+| Rule | What it decides |
+| --- | --- |
+| P1 base | A runtime change (`pworker priority ID N`, `POST /v1/control/priority/ID`, logged with who and when) wins; then the file's entry for the workflow, the purpose, the job kind; then what the work declared (`x-pworker-priority`, a job's `priority`); else 60. |
+| P2 deadline | A workflow whose deadline is within `urgentHours` gets +20 (at most 100). |
+| P3 aging | Waiting work gains `aging.step` per `aging.everyMinutes`, capped below the next band (20 stays at or under 39). |
+| P4 order | Higher effective priority first; equal: the one waiting longer. Queued requests of a job take the job's priority at each start, so a runtime change re-ranks them at once. |
+| P5 slots | A request starts only while the upstream's busy slots stay under the cap of its priority (`slots`: `{min, share \| slots \| "free"}`); a lower priority never gets a larger cap. |
+| P6 background | Below `backgroundBelow`: only the background share of rate limits, never a fallback because of a wait, paused first under memory pressure. |
+| P7 GPU window | An exclusive GPU step stops the server only when it outranks the pending LLM work, or that work was idle long enough. |
+
+### GPU windows
+
+`gpuWindow` names the upstream of the local server, its `stop` and `start` commands (`{argv, cwd, env}`), the GPU
+`launcher` and the `health` URL (optionally `slots` with `waitServerIdle`). `pworker gpu-window --reason TEXT --run CMD`
+runs these steps, each logged:
+
+1. hold the upstream (and pause the jobs that use it);
+2. drain it (past `drainTimeoutMs`, give up without stopping anything);
+3. run the stop command;
+4. run the command through the launcher;
+5. run the start command and wait for health;
+6. resume.
+
+Once step 3 has begun, steps 5 and 6 always run. A second window is refused while one is open. A restarted proxy
+continues the window from its record.
+
+### Host operations
+
+`hostOps` is an allow-list of the owner's commands that a task phase may run (`### host` with `{op, args}`):
+
+- argv templates, with typed parameters (`path` inside the task folder, `name`, `int`, `enum:a|b`);
+- a fixed working directory and environment additions (`${proxy}`, `${job}`, `${purpose}`, `${priority}`);
+- a time limit, and `enabled: false` to refuse an operation until the owner allows it.
+
+### GPU scheduler
+
+`scheduler` (with a `gpuWindow`) decides every `tickMs` (15 s) what runs on the GPU. Every decision is written to
+`<home>/control/decisions.jsonl`, with the rule that fired.
+
+A GPU job is a chain of steps. Each step has:
+
+- a command;
+- a mode: `exclusive` (in a GPU window), `shared` (beside the server, with a memory need), `cpu`, or `decision`;
+- a memory need: the declared one, or the larger peak learned from earlier runs;
+- a progress pattern, a stall timeout and a priority.
+
+Steps run detached, with their output and exit code in files, so a restarted proxy adopts a running step and
+continues the chain.
+
+| Rule | Fires when, and does |
+| --- | --- |
+| `step.exit` | A step ended: queue the next step, or the job is done or failed. Output checks run. |
+| `step.stall` | No progress within the stall timeout: stop the step, mark the job stalled, write a notice. |
+| `memory.ladder` | MemAvailable < `memory.pressureGiB`: one rung per tick: pause background LLM jobs, halve the proxy's concurrency, stop the lowest-priority GPU job (queued again), and below `criticalGiB` stop the server with its stop command. |
+| `memory.recover` | MemAvailable ≥ `recoverGiB` for `recoverTicks`: resume what the ladder paused, and start a server that the ladder stopped. |
+| `qwen.health` | The server should be up but health failed `healthFailTicks` times, and no other program holds the GPU lock: restart it with its scripts. |
+| `concurrency` | The proxy's concurrency to the server is lowered by a step when memory is low or the per-request speed is below `speedFloorTps`; raised by 1 when requests are deferred and memory is fine; with a cooldown. |
+| `admit.disk` | Nothing starts while disk free < `disk.minFreeGiB`. |
+| `admit.shared` / `admit.cpu` | Start when MemAvailable − need ≥ `memory.marginGiB` (shared: and no exclusive step runs). Shared steps get `sharedEnv` (their own GPU lock). |
+| `window.outranks` / `window.idle` | Open a GPU window for an exclusive step: when it outranks the pending LLM work (proxy queue, running jobs, and direct clients' busy slots counted at `window.directPriority`), or when the LLM work was idle for `window.idleMinutes`. Never beside a foreign GPU lock holder; after a given-up window, wait `retryAfterMs`. |
+| `qwen.parallel` | The server's `--parallel` for its next start in a window: up when requests were often deferred, down after a memory ladder. |
+| `workflow.decision` | A decision step evaluates its rule on numbers read from JSON files; false ends the chain. |
+| `priority` | A runtime priority change. |
+
+`pworker gpu-job plan` is a dry run: it prints every step, its effective priority, its need and the rule that would
+decide it now. `pworker gpu-job submit|list|show|cancel|decisions` manage the jobs.
+
+### Job kinds and workflows
+
+A job kind is a Markdown file (`<kindsDir>/<kind>.md`) with these sections, each holding JSON:
+
+- `## parameters`: typed parameters (`name`, `path`, `int`, `number`, `text`, `enum:a|b`; values are shell-quoted
+  in the command);
+- `## command`;
+- `## inputs`;
+- `## resources`: `mode`, `memGiB`, `progress`, `progressFile`, `stallTimeoutMs` or `stallMinutes`, `launcher`,
+  `cwd`, `env`; numbers may be parameters;
+- `## outputs`;
+- `## checks`.
+
+A workflow is a Markdown file with `## parameters` and `## step <name>` sections. Each step is
+`{kind, params}` or a `{decision: {rule, values}}`. Adding a kind means adding a file.
+
 ## Implementation status
 
 The executor is deterministic and does not plan agentic loops while running. Compiling a text request makes an LLM call on the `good` tier; without an available provider, compilation cannot run, while model-free `.json` tasks can run offline.
@@ -231,7 +360,7 @@ One explicit `flush` can execute **batched model phase → individual local phas
 
 ## Markdown task declarations
 
-Markdown (`.md` or `.markdown`) is an alternative source format for the same validated phase map. It does not execute while loading. Use `## phaseName`, subheadings `### tier`, `### batch`, `### next` with a single value below each, and fenced sections `### template`, `### code`, optionally `### request` (JSON for rare per-phase overrides). An optional single `# Title` precedes the phases. Other text, unknown fields, duplicate phases/fields and unclosed fences are rejected.
+Markdown (`.md` or `.markdown`) is an alternative source format for the same validated phase map. It does not execute while loading. Use `## phaseName`, subheadings `### tier`, `### batch`, `### next` with a single value below each, and fenced sections `### template`, `### code`, optionally `### request` (JSON for rare per-phase overrides) and `### host` (JSON `{op, args}`: an allow-listed host operation, see the control plane). An optional single `# Title` precedes the phases; text between the title and the first phase is a description for people and is ignored. Other text, unknown fields, duplicate phases/fields and unclosed fences are rejected.
 
 ````markdown
 # Transform and finish

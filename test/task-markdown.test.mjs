@@ -64,3 +64,10 @@ test('compact field headings accept optional spaces and reject duplicate or ambi
  assert.throws(()=>parseTaskSource('## begin\n### tier:null\n### tier:small','.md'),/duplicate/);
  assert.throws(()=>parseTaskSource('## begin\n### batch:maybe','.md'),/true or false/);
 });
+
+test('Markdown: text between the title and the first phase is a description and is ignored; without a title it is refused',()=>{
+ const md='# Judge\n\nWhat it does, for people.\n\n1. **todo** first\n\n```bash\npworker job submit x.md\n```\n\n## begin\n\n### tier:null\n\n### code\n\n```javascript\nthis.end(1)\n```\n';
+ assert.deepEqual(parseTaskSource(md,'.md'),{begin:{tier:null,code:'this.end(1)'}});
+ assert.throws(()=>parseTaskSource('Some text\n\n## begin\n### tier:null\n','.md'),/expected a phase heading/);
+ assert.throws(()=>parseTaskSource('# T\n\n## begin\n\nloose text\n','.md'),/unexpected text/);
+});

@@ -8,6 +8,8 @@ Install from the open source repository with `git clone https://github.com/Assis
 
 Run the test suite with `npm test`.
 
+The proxy can also be the scheduler of a machine's local-LLM and GPU work: durable jobs with pause, resume and cancel, numeric priorities declared in one file, `pworker wait` and `pworker events`, GPU windows, allow-listed host operations and a rule-based GPU scheduler. See "Control plane" in [PWORKER.md](PWORKER.md).
+
 
 ## Hardware caps
 
