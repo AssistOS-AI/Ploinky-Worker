@@ -145,23 +145,37 @@ test('qwen.health: a failing health check restarts the server through its script
 test('concurrency: lowered when generation is slow or memory low, raised when requests queue and all is fine, with a cooldown', async () => {
   const r = rig();
   try {
-    r.m.slots = { total: 16, busy: 10 }; r.m.metrics.predictedTokensPerSecond = 2;
-    await r.ticks(4);
+    // the speed comes from the counters between ticks (the momentary gauge may read 0 between decodes)
+    let rate = 2;
+    Object.assign(r.m.metrics, { tokensPredictedTotal: 0, tokensPredictedSecondsTotal: 0, predictedTokensPerSecond: 0 });
+    const ticks = async (n) => { for (let i = 0; i < n; i++) { r.m.metrics.tokensPredictedSecondsTotal += 10; r.m.metrics.tokensPredictedTotal += rate * 10; await r.ticks(1); } };
+    r.m.slots = { total: 16, busy: 10 };
+    await ticks(4);
     assert.equal(r.limiter.maxConcurrent, 14);
-    await r.ticks(1);
+    await ticks(1);
     assert.equal(r.limiter.maxConcurrent, 14, 'cooldown');
-    r.m.metrics.predictedTokensPerSecond = 12; r.m.slots.busy = 4;
+    rate = 12; r.m.slots.busy = 4;
     const release = []; const jobs = Array.from({ length: 16 }, () => r.limiter.schedule(() => new Promise((ok) => release.push(ok)), null, 1));
     await sleep(10);
     assert.ok(r.limiter.depth > 0);
-    await r.ticks(4);
+    await ticks(4);
     assert.equal(r.limiter.maxConcurrent, 15);
     assert.deepEqual(r.s.decisions().filter((d) => d.rule === 'concurrency').map((d) => d.action), ['lower 16 -> 14', 'raise 14 -> 15']);
     r.m.memAvailableGiB = 18; // below lowGiB (20)
-    await r.ticks(4);
+    await ticks(4);
     assert.equal(r.limiter.maxConcurrent, 13);
     for (;;) { if (!release.length) { await sleep(10); if (!release.length) break; } release.shift()(); }
     await Promise.all(jobs);
+  } finally { r.close(); }
+});
+
+test('concurrency: a momentary speed gauge of 0 with no generation counted changes nothing', async () => {
+  const r = rig();
+  try {
+    r.m.slots = { total: 16, busy: 9 }; r.m.metrics.predictedTokensPerSecond = 0;
+    await r.ticks(6);
+    assert.equal(r.limiter.maxConcurrent, 16);
+    assert.equal(r.s.decisions().filter((d) => d.rule === 'concurrency').length, 0);
   } finally { r.close(); }
 });
 
