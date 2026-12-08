@@ -336,6 +336,24 @@ test('dailyMax caps the calls of a client per day', async () => {
   } finally { await t.close(); }
 });
 
+test('pool mode confirm: the first judges, the next confirms only what it accepted; failures move down the list', async () => {
+  rmSync(FLAG, { force: true });
+  const KEY = { 'goal-judge': '(?m)^\\W*(\\d+)\\W+GOAL\\W+(ok|wrong)' };
+  const t = await setup({ local: fakeUp('good'), down: fakeUp('broken'), g1: fakeUp('good'), liar: fakeUp('liar'), half: fakeUp('half'),
+    judge: { kind: 'pool', mode: 'confirm', members: ['down', 'liar', 'g1'], agreeKeys: KEY, maxTries: 5 },
+    rej: { kind: 'pool', mode: 'confirm', members: ['half', 'g1'], agreeKeys: KEY } }, { extra: { lanes: { timers: false } } });
+  try {
+    // down fails -> liar judges (1 ok, 2 wrong) -> g1 confirms item 1: it says wrong, so item 1 is a split, not accepted
+    const r = await chat(t.base, '/u/local/v1/chat/completions', 'MULTI', { 'x-pworker-task-kind': 'goal-judge' }, { model: 'judge' });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-pworker-upstream'), 'liar,g1'); assert.equal(r.headers.get('x-pworker-split-items'), '1');
+    assert.equal((await r.json()).choices[0].message.content, '1 g1 ok good\n1 GOAL wrong\n2 g1 ok liar\n2 GOAL wrong');
+    // the first rejects everything: no second call
+    const q = await chat(t.base, '/u/local/v1/chat/completions', 'MULTI', { 'x-pworker-task-kind': 'goal-judge' }, { model: 'rej' });
+    assert.equal(q.headers.get('x-pworker-upstream'), 'half'); assert.equal(q.headers.get('x-pworker-consensus'), 'first-rejects');
+  } finally { await t.close(); }
+});
+
 test('pool mode overflow: the first member while it has a free lane, the next one takes the rest', async () => {
   const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
   const t = await setup({ main: slowUp(), extra1: slowUp(), w: { kind: 'pool', mode: 'overflow', members: ['main', 'extra1'] } },

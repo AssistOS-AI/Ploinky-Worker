@@ -134,7 +134,7 @@ A pool is one name for several engines. Each engine is still addressable alone (
 | --- | --- |
 | `kind` | `"pool"` |
 | `members` | `[{upstream, model?, quality?}]` or upstream names |
-| `mode` | `spread` (default), `first`, `overflow` or `consensus` |
+| `mode` | `spread` (default), `first`, `overflow`, `confirm` or `consensus` |
 | `arbiter` | consensus: the engine that decides a split (default: another member) |
 | `unit` | consensus: `answer` (default), `line`, or `item`; or `{kind: unit}` |
 | `fallback` | `[upstream, ...]` tried in order when no member answered; the request goes there unchanged |
@@ -150,6 +150,7 @@ The modes:
 | --- | --- |
 | `spread` | The engine with the largest free share of its lanes answers; a failed attempt moves to another |
 | `first` | The engines in their order: the first enabled one (an ordered chain, e.g. a writer with a cheaper second) |
+| `confirm` | A judge: the first available engine judges; the items it accepts go to the next available engine to confirm; an item is accepted only when both accept (`acceptVerdict`, default `ok`; unit item). A rejected or unanswered item is not accepted (header `x-pworker-split-items`); a failed engine moves to the next one in the list |
 | `overflow` | The engines in their order, the first with a free lane: a main engine, the next ones take only what it cannot; all busy: the least loaded |
 | `consensus` | Two engines answer the same request at once. When their answers agree (`agreeKeys`), that answer is delivered; otherwise the `arbiter` answers too and decides. With `unit: "line"` the arbiter decides only the lines that differ. With `unit: "item"` the agreement key has two groups, (item id)(verdict), e.g. `(?m)^\W*(\d+)\W+GOAL\W+(ok|wrong)`: the arbiter decides only the items whose verdicts differ, and the delivered answer has, per item, the lines (those starting with the item id) of an engine whose verdict won |
 
