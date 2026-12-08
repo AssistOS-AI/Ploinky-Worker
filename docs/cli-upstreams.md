@@ -2,8 +2,9 @@
 
 Ploinky Workers can use an AI command-line client that is installed and logged in on the machine as an upstream, without
 agency: the chat messages become one prompt, the client runs once with every tool it allows switched off, and its text
-answer comes back as an OpenAI chat completion. A pool spreads requests over several upstreams as parallel lanes and
-keeps each member honest with health rules and known-answer canaries. Both are ordinary upstreams: `/u/<name>` serves
+answer comes back as an OpenAI chat completion. A pool spreads requests over several upstreams as parallel lanes (or asks two at once
+and lets a third decide a split), keeps each engine honest with health rules and known-answer canaries, and a route
+sends a purpose to a pool whatever upstream its client named. Both are ordinary upstreams: `/u/<name>` serves
 the OpenAI chat endpoint, a tier entry may name them, and every request goes through the same queue, limits, retries,
 request log, cache and usage accounting as an HTTP provider.
 
@@ -14,8 +15,8 @@ Code: `lib/cli-upstream.mjs`, `lib/pool.mjs`. Tests (fake clients, no real clien
 | Field | Meaning |
 | --- | --- |
 | `kind` | `"cli"` |
-| `adapter` | `copilot`, `opencode`, `devin`, or `command` (any program; see below) |
-| `command` | The program; default `copilot`, `opencode2`, `devin` |
+| `adapter` | `copilot`, `opencode`, `devin`, `vibe`, or `command` (any program; see below) |
+| `command` | The program; default `copilot`, `opencode2`, `devin`, `vibe` |
 | `model` | The model the client runs. A request that names another model (a client written for another server) gets this one |
 | `models` | `{alias: model}`: one upstream per model, named `<provider>-<alias>`, each with its own queue and limits |
 | `perModel` | `{alias: {limits, timeoutMs, ...}}`: fields of one expanded upstream |
@@ -25,7 +26,8 @@ Code: `lib/cli-upstream.mjs`, `lib/pool.mjs`. Tests (fake clients, no real clien
 | `retry` | Default `{max: 2, max5xx: 1, baseMs: 2000, maxWaitMs: 120000}` |
 | `promptSuffix` | A line added to every prompt; default: answer from the text only, use no tools. `""` adds nothing |
 | `extraArgs` | More arguments for the client, e.g. `["--auto-tier", "balance"]` for copilot |
-| `price` | `{inputPerM, cachedPerM, outputPerM}` USD, for clients that report tokens but no cost (devin) |
+| `price` | `{inputPerM, cachedPerM, outputPerM}` USD, for clients that report tokens but no cost (devin; vibe for models it has no price for) |
+| `thinking`, `maxPricePerCall` | Adapter `vibe`: the reasoning level (default `low`) and the price cap of one call (default 0.5 USD) |
 | `creditUsd` | USD per reported credit (copilot's AI credits); without it only the credits are recorded |
 | `retryAfterMs` | The wait given with a rate-limit refusal that names none (default 60000) |
 | `args`, `env` | Adapter `command`: the arguments, with `{prompt}`, `{promptFile}` and `{model}` replaced; extra environment |
@@ -50,6 +52,7 @@ fields are not passed to the clients; the clients do not offer them.
 | `copilot` (GitHub Copilot CLI) | `copilot -p <prompt> --model <m> --silent --stream off --usage-output-file <f>` | `--available-tools=` (an empty tool list), `--no-custom-instructions`, `--disable-builtin-mcps`, `--no-ask-user`; never `--allow-all*` or `--yolo` | tokens and AI credits from the usage file; `x-credit-cost` |
 | `opencode` (OpenCode 2.0 preview) | `opencode2 run --standalone -m <provider/model> --format json <prompt>` | the configuration (`OPENCODE_CONFIG_CONTENT`) denies every tool that reads, writes, runs or fetches; never `--auto` | tokens and cost from the `step_finish` events |
 | `devin` | `devin --model <m> --permission-mode normal --export <f> -p --prompt-file <f>` | normal mode approves only read-only tools; the prompt asks for none; tool calls are counted | tokens from the export, priced with `price`; the session is removed after the call |
+| `vibe` (Mistral Vibe CLI; DeepSeek models) | `vibe -p --prompt-file <f> --model <m> --thinking low --max-turns 1 --max-price <cap> --output text --output-dir <d> --trust` | `--enabled-tools none`, one turn | tokens and cost from `export.json`; `price` when it reports 0 |
 | `command` | `command` with `args` | up to the program | none |
 
 Notes from the setup of 2026-12-08:
@@ -61,6 +64,12 @@ Notes from the setup of 2026-12-08:
   its confined JavaScript runtime (no imports, no filesystem, no network; it can only call the other tools, which are
   all denied). `--standalone` runs a private server for the call, because the background service would not see the
   call's configuration. Free models answer at no cost; their providers may log prompts.
+- devin lists its models with `devin models` (58 families on 2026-12-08, each with its price): `swe-2-flash-medium`
+  ($0.10 / $0.01 cached / $0.50 per million tokens in, cached, out), `swe-2-medium` (the full SWE-2: $0.50 / $0.05 /
+  $2.50), `swe-2-1-medium` ($2 / $0.20 / $10), `gpt-6-luna-none` ($0.10 / $0.01 / $0.50), and Claude, GPT, Gemini,
+  DeepSeek, Kimi and GLM models. One upstream per model with `models`, each with its own `price` in `perModel`.
+- vibe reports cost 0 for `deepseek-v4-1-flash-1017` (no price in its catalog), so the adapter prices the tokens with `price`.
+  Its own instructions are about 7,000 tokens per call (half of them cached).
 - A single argument is limited to 120,000 characters (Linux allows 128 KiB); a longer prompt is refused with 413 for
   copilot and opencode. Devin reads the prompt from a file.
 
@@ -79,51 +88,124 @@ Example (`~/.pworker/config.json`):
 `curl http://127.0.0.1:18080/u/opencode-deepseek-flash/v1/chat/completions -d '{"model":"x","messages":[...]}'`
 then runs `opencode2` once with that model.
 
+## Lanes
+
+A lane is one request an engine may run at a time. The lane registry (`config.lanes`, one per server) keeps the state of
+every upstream that a pool or a route uses, shared by all of them: if `copilot` is a member of two pools, both see the
+same lanes, health and canaries.
+
+| Field of `lanes` | Meaning |
+| --- | --- |
+| `start`, `max`, `upAfter` | Calibration: lanes start at `start` (default 1), double after `upAfter` (4) answers per lane in a row while the engine was full, up to the engine's own `lanes` or `max` (8) |
+| `members` | `{upstream: {lanes?, start?, quality?: {kind: score}, enabled?}}`: per engine; `enabled: false` keeps it off until the configuration changes |
+| `health` | `{maxErrors: 3, maxFormatFailures: 3, cooldownMs: 600000, rateLimitCooldownMs: 300000, authCooldownMs: 21600000, probeEveryMs: 60000, maxCooldownMs: 21600000}` |
+| `canaries` | `{file, files?: {kind: file}, every: 20, window: 10, minSamples: 5, minAccuracy: 0.6, probe: 3}` |
+| `answerFormats` | `{kind: regex}`: an answer that does not match breaks the format of its kind (a `(?m)` or `(?i)` prefix sets flags) |
+| `agreeKeys` | `{kind: regex}`: what two answers must share to agree (default: the whole answer, spaces and case ignored) |
+| `timers` | `false` turns the background re-enable timer off (tests) |
+
+What happens to each engine:
+
+1. **Lanes.** An engine runs at most `lanes` requests at once (its queue's `maxConcurrent`). A rate limit or a timeout
+   halves them, and the halved value becomes its ceiling: it stops growing there.
+2. **Attempt.** A pool sends a request to an engine through the normal forwarder (its queue, log and cost accounting),
+   without the engine's own retries, so a failure moves to another engine at once.
+3. **Health.** A rate limit disables the engine for its Retry-After, at least `rateLimitCooldownMs`; `maxErrors` failures
+   in a row (5xx, timeouts) or `maxFormatFailures` answers in a row that break the kind's `answerFormats` disable it for
+   its cool-down; a client that is not logged in is disabled for `authCooldownMs`.
+4. **Canaries.** After every `every` answers an engine gave, it gets one canary in the background: a line of the canary
+   file (`{kind, messages, expect: {match?, noMatch?}}`, regexes) of the same task kind, whose right answer is known.
+   Canaries are never delivered to a client. When the share of passed canaries over the last `window` canaries of a
+   kind falls under `minAccuracy` (with at least `minSamples`), the engine is disabled for drift.
+5. **Re-enable.** Every `probeEveryMs`, a disabled engine past its cool-down gets `probe` canaries (one short health prompt
+   when there is no canary file). It comes back at one lane when it passes at least `minAccuracy` of them; otherwise its
+   cool-down doubles, up to `maxCooldownMs`.
+
+The state (lanes, ceilings, disabled engines, canary windows) is kept in `<dataDir>/lanes.json`, so a restart keeps what
+was learned. `GET /health` (`lanes`) and `pworker status` show every engine: on or the reason it is off and until when,
+lanes, busy, served, failed, rate limits, timeouts, canary accuracy per kind.
+
 ## A pool
 
-A pool is one name for several upstreams. Each member is still addressable alone.
+A pool is one name for several engines. Each engine is still addressable alone (`/u/<engine>`).
 
 | Field | Meaning |
 | --- | --- |
 | `kind` | `"pool"` |
-| `members` | `[{upstream, lanes?, model?, quality?: {kind: score}, enabled?}]` or upstream names |
-| `lanes` | Calibration: `{start: 1, max: 8, upAfter: 4}` |
-| `bars` | `{kind: minimum quality}`: a member serves a task kind only when its `quality[kind]` (else `quality.default`, else 0) reaches the bar |
-| `answerFormats` | `{kind: regex}`: an answer that does not match breaks the format of its kind (a `(?m)` or `(?i)` prefix sets flags) |
-| `agreeKeys` | `{kind: regex}`: what two answers must share to agree (the matches joined; default the whole answer, spaces and case ignored) |
-| `health` | `{maxErrors: 3, maxFormatFailures: 3, cooldownMs: 600000, rateLimitCooldownMs: 300000, authCooldownMs: 21600000, probeEveryMs: 60000, maxCooldownMs: 21600000}` |
-| `canaries` | `{file, every: 20, window: 10, minSamples: 5, minAccuracy: 0.6, probe: 3}` |
-| `maxTries` | Members tried for one request (default 3) |
-| `onSplit` | `error` (default: 409 `agreement_split`) or `first` |
+| `members` | `[{upstream, model?, quality?}]` or upstream names |
+| `mode` | `spread` (default), `first` or `consensus` |
+| `arbiter` | consensus: the engine that decides a split (default: another member) |
+| `unit` | consensus: `answer` (default), `line`, or `item`; or `{kind: unit}` |
+| `fallback` | `[upstream, ...]` tried in order when no member answered; the request goes there unchanged |
+| `bars` | `{kind: minimum quality}`: an engine serves a task kind only when its quality for the kind reaches the bar |
+| `taskKind` | The task kind when the request names none (header `x-pworker-task-kind`) |
+| `answerFormats`, `agreeKeys` | As in `lanes`, for this pool only |
+| `maxTries` | Engines tried for one request (default 3) |
+| `onSplit` | consensus without an arbiter answer: `error` (409 `agreement_split`, default) or `first` |
 
-What the pool does with each request:
+The modes:
 
-1. **Task kind.** The header `x-pworker-task-kind` names it (`default` without one). Only enabled members at or above
-   the kind's bar are candidates.
-2. **Lanes.** Among the candidates, the member with the largest free share of its lanes goes first. A member runs at
-   most `lanes` requests at once (its queue's `maxConcurrent`). Lanes start at `lanes.start` and double after
-   `upAfter` answers per lane in a row while the member was full, up to the member's `lanes` or `lanes.max`. A rate
-   limit or a timeout halves them, and the halved value becomes the member's ceiling: it stops growing there.
-3. **Attempt.** The request goes to the member through the normal forwarder (its queue, log and accounting), without
-   the member's own retries, so a failure moves to another member at once (up to `maxTries`).
-4. **Health.** A rate limit disables the member for its Retry-After, at least `rateLimitCooldownMs`; `maxErrors`
-   failures in a row (5xx, timeouts) or `maxFormatFailures` answers in a row that break the kind's `answerFormats`
-   disable it for its cool-down; a client that is not logged in is disabled for `authCooldownMs`.
-5. **Canaries.** After every `every` answers a member gave, it gets one canary in the background: a line of the canary
-   file (`{kind, messages, expect: {match?, noMatch?}}`, regexes) of the same task kind, whose right answer is known.
-   Canaries are never delivered to a client. When the share of passed canaries over the last `window` canaries of a
-   kind falls under `minAccuracy` (with at least `minSamples`), the member is disabled for drift.
-6. **Re-enable.** Every `probeEveryMs`, a disabled member past its cool-down gets `probe` canaries (one short health
-   prompt when there is no canary file). It comes back at one lane when it passes at least `minAccuracy` of them;
-   otherwise its cool-down doubles, up to `maxCooldownMs`.
-7. **Agreement.** The header `x-pworker-agree: 2` sends the request to two members at once; the answer is delivered
-   only when both share the kind's `agreeKeys`. On a split a third member decides by majority. `x-pworker-agree: 3`
-   asks three at once and takes the majority. No majority: 409 `agreement_split` (or the first answer with `onSplit: first`).
+| Mode | What it does |
+| --- | --- |
+| `spread` | The engine with the largest free share of its lanes answers; a failed attempt moves to another |
+| `first` | The engines in their order: the first enabled one (an ordered chain, e.g. a writer with a cheaper second) |
+| `consensus` | Two engines answer the same request at once. When their answers agree (`agreeKeys`), that answer is delivered; otherwise the `arbiter` answers too and decides. With `unit: "line"` the arbiter decides only the lines that differ. With `unit: "item"` the agreement key has two groups, (item id)(verdict), e.g. `(?m)^\W*(\d+)\W+GOAL\W+(ok|wrong)`: the arbiter decides only the items whose verdicts differ, and the delivered answer has, per item, the lines (those starting with the item id) of an engine whose verdict won |
 
-Answers carry `x-pworker-pool` and `x-pworker-pool-member` (and `x-pworker-agreement`, e.g. `2/3`). `GET /health` shows
-each pool's members: enabled or the reason it is not, lanes, ceiling, running, served, failed, rate limits, quality,
-and canary accuracy per kind. The state (lanes, ceilings, disabled members, canary windows) is kept in
-`<dataDir>/pool-<name>.json`, so a restart keeps what was learned.
+Every consensus request is recorded in `<dataDir>/consensus-YYYY-MM-DD.jsonl`: time, pool, purpose, job, task kind,
+a hash of the prompt, each engine's answer (cut at 4,000 characters) and time, the arbiter's, and the outcome
+(`agree`, `arbiter`, `arbiter-lines`, `arbiter-items` with the engine chosen per item, `split`, `single`, `unavailable`).
+Answers carry `x-pworker-pool`, `x-pworker-pool-member` (the engines whose answer was used) and `x-pworker-consensus`.
+The header `x-pworker-agree: 2|3` asks a pool of any mode for that many agreeing engines.
+
+## Routes: a purpose served by its engines
+
+`routes` in the priorities file (else `routes` in the configuration) maps purpose patterns to a pool: the name of a
+pool upstream, or an inline pool.
+
+```json
+"routes": {
+  "sop:semantic-judge*": {"mode": "consensus", "members": ["copilot", "devin-flash"], "arbiter": "deepseek-vibe", "unit": "item", "taskKind": "goal-judge"},
+  "sop:datagen*": "writers"
+}
+```
+
+A request whose purpose matches is served by that pool whatever upstream or tier the client named, so the clients keep
+the same OpenAI call. When the pool cannot answer (every engine off or failing), the request goes to the pool's
+`fallback`, and finally to the upstream the client named: for a routed purpose the local Qwen becomes the fallback, not
+the default. A key starting with `_` is ignored (a route kept but switched off). The file is read again when it changes.
+
+Accounting: the request log has one record per engine call, with the purpose, so `pworker status` shows the cost per
+purpose of the last 24 hours (USD and Copilot credits) split per engine, and the lanes.
+
+## Example: judge lanes
+
+```json
+{
+  "providers": {
+    "copilot": {"kind": "cli", "adapter": "copilot", "model": "auto", "extraArgs": ["--auto-tier", "balance"], "retry": {"max": 0, "max5xx": 0}, "timeoutMs": 420000},
+    "devin": {"kind": "cli", "adapter": "devin", "workdir": "/home/salboaie/work/sopworlds", "retry": {"max": 0, "max5xx": 0}, "timeoutMs": 420000,
+      "models": {"flash": "swe-2-flash-medium", "swe2": "swe-2-medium"},
+      "perModel": {"flash": {"price": {"inputPerM": 0.1, "cachedPerM": 0.01, "outputPerM": 0.5}},
+                   "swe2": {"price": {"inputPerM": 0.5, "cachedPerM": 0.05, "outputPerM": 2.5}}}},
+    "deepseek-vibe": {"kind": "cli", "adapter": "vibe", "model": "deepseek-v4-1-flash-1017", "thinking": "low", "maxPricePerCall": 0.5,
+      "price": {"inputPerM": 0.3, "cachedPerM": 0.01, "outputPerM": 1.2}},
+    "judge": {"kind": "pool", "mode": "consensus", "members": ["copilot", "devin-flash"], "arbiter": "deepseek-vibe", "unit": "item", "taskKind": "goal-judge", "fallback": ["qwen"]},
+    "judge-swe2": {"kind": "pool", "mode": "consensus", "members": ["copilot", "devin-flash"], "arbiter": "devin-swe2", "unit": "item", "taskKind": "goal-judge"},
+    "fast": {"kind": "pool", "members": ["copilot", "devin-flash"]}
+  },
+  "lanes": {
+    "start": 4, "max": 8,
+    "members": {"copilot": {"lanes": 8}, "devin-flash": {"lanes": 8}, "devin-swe2": {"lanes": 4}, "deepseek-vibe": {"lanes": 6}},
+    "canaries": {"file": "<data>/canaries-goal-judge.jsonl", "every": 20},
+    "answerFormats": {"goal-judge": "(?m)^\\W*\\d+\\W+GOAL\\W+(ok|wrong)"},
+    "agreeKeys": {"goal-judge": "(?m)^\\W*(\\d+)\\W+GOAL\\W+(ok|wrong)"}
+  }
+}
+```
+
+`devin-swe2` (Devin's full SWE-2 model, about five times the price of the Flash model) has its own lanes and cost lines;
+`judge-swe2` uses it as the arbiter instead of DeepSeek. Free models (`opencode`, OpenRouter) can be one more pool or
+member with `"enabled": false` in `lanes.members` until wanted; the health rules switch them off when they time out.
 
 ## Fallback and overflow per request or phase
 

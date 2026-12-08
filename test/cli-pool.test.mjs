@@ -26,6 +26,11 @@ if (model === 'broken') { process.stderr.write('internal error'); process.exit(3
 if (model === 'nologin') { process.stderr.write('You are not logged in. Please log in.'); process.exit(1); }
 if (model === 'slow') await new Promise((r) => setTimeout(r, 400));
 if (model === 'noformat') { console.log('I think it is probably fine.'); process.exit(0); }
+if (p.includes('MULTI')) {
+  // two items: good says 1 wrong, 2 ok; liar 1 ok, 2 wrong; half 1 wrong, 2 wrong
+  const v = { good: ['wrong', 'ok'], liar: ['ok', 'wrong'], half: ['wrong', 'wrong'] }[model] ?? ['ok', 'ok'];
+  console.log('1 g1 ok ' + model); console.log('1 GOAL ' + v[0]); console.log('2 g1 ok ' + model); console.log('2 GOAL ' + v[1]); process.exit(0);
+}
 const liar = model === 'liar' && !existsSync(${JSON.stringify(FLAG)});
 console.log('1 g1 ok');
 console.log(wrong && !liar ? '1 GOAL wrong none it says nothing' : '1 GOAL ok');
@@ -298,6 +303,21 @@ test('consensus per line: only the differing lines go to the arbiter', async () 
   } finally { await t.close(); }
 });
 
+test('consensus per item: the arbiter decides only the items whose verdicts differ', async () => {
+  const t = await setup({
+    g1: fakeUp('good'), liar: fakeUp('liar'), arb: fakeUp('half'),
+    judge: { kind: 'pool', mode: 'consensus', members: ['g1', 'liar'], arbiter: 'arb', unit: 'item', agreeKeys: { 'goal-judge': '(?m)^\\W*(\\d+)\\W+GOAL\\W+(ok|wrong)' } },
+  }, { extra: { lanes: { timers: false } } });
+  try {
+    const r = await chat(t.base, '/u/judge/v1/chat/completions', 'MULTI', { 'x-pworker-task-kind': 'goal-judge' });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).choices[0].message.content, '1 g1 ok good\n1 GOAL wrong\n2 g1 ok liar\n2 GOAL wrong');
+    const file = readdirSync(t.dataDir).find((f) => f.startsWith('consensus-'));
+    const rec = JSON.parse(readFileSync(join(t.dataDir, file), 'utf8').trim());
+    assert.equal(rec.outcome, 'arbiter-items'); assert.equal(rec.split_items, 2); assert.deepEqual(rec.chosen, { 1: 'g1', 2: 'liar' });
+  } finally { await t.close(); }
+});
+
 test('routes: a purpose goes to its engine chain; the named upstream is the last resort', async () => {
   rmSync(FLAG, { force: true });
   const t = await setup({
@@ -325,6 +345,7 @@ test('vibe adapter: one turn, no tools, price from the configured rate when vibe
     require_mkdir(join(d, 'out'));
     writeFileSync(join(d, 'out', 'export.json'), JSON.stringify({ usage: { input_tokens: 1000, cached_input_tokens: 400, output_tokens: 10 }, cost_usd: 0, steps: 1, error: null }));
     const r = ADAPTERS.vibe.parse({ stdout: 'Blue\n', stderr: '', code: 0, dir: d, up });
+    assert.equal(classify('Error: Upgrade to Pro to access this model (https://devin.ai/pricing)'), 'plan');
     assert.equal(r.text, 'Blue'); assert.equal(r.usd, +((600 * 1 + 400 * 0.1 + 10 * 2) / 1e6).toFixed(6));
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
