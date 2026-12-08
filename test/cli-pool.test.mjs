@@ -558,6 +558,19 @@ test('throttle: a refusal that names a reset time shorter than the backoff step 
   } finally { await t.close(); }
 });
 
+test('spending limits: an engine past its `until` is never used; one at its daily cap yields to the next engine', async () => {
+  const t = await setup({ old: fakeUp('good'), capped: fakeUp('good'), other: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['old', 'capped', 'other'], onAllDown: 'fail' } },
+    { extra: { lanes: { timers: false, members: { old: { until: '2020-01-31' }, capped: { dailyCap: { calls: 1 } } } } } });
+  try {
+    const a = await chat(t.base, '/u/p/v1/chat/completions', 'x');
+    assert.equal(a.headers.get('x-pworker-upstream'), 'capped', 'the expired engine is skipped');
+    const b = await chat(t.base, '/u/p/v1/chat/completions', 'y');
+    assert.equal(b.headers.get('x-pworker-upstream'), 'other', 'the capped engine is skipped after its daily cap');
+    const st = await laneStates(t.base);
+    assert.match(st.old.limited, /period ended 2020-01-31/); assert.match(st.capped.limited, /daily cap of 1 calls/); assert.equal(st.capped.today.calls, 1);
+  } finally { await t.close(); }
+});
+
 test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
   const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
     { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });

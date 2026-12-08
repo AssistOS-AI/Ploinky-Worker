@@ -139,7 +139,7 @@ keeps the state of every engine that a pool or route uses, shared by all of them
 | Field of `lanes` | Meaning |
 | --- | --- |
 | `start`, `max`, `upAfter` | Lanes start at `start` (default 1), double after `upAfter` (4) answers per lane in a row while the engine was full, up to the engine's `lanes` or `max` (8) |
-| `members` | `{upstream: {lanes?, start?, quality?: {kind: score}, enabled?, throttle?}}`; `enabled: false` keeps an engine off until the configuration changes; `throttle`: see below |
+| `members` | `{upstream: {lanes?, start?, quality?: {kind: score}, enabled?, throttle?, until?, dailyCap?}}`; `enabled: false` keeps an engine off until the configuration changes; `throttle`, `until`, `dailyCap`: see below |
 | `health` | `{maxErrors: 3, maxFormatFailures: 3, cooldownMs: 600000, rateLimitCooldownMs: 300000, authCooldownMs: 21600000, probeEveryMs: 60000, maxCooldownMs: 21600000}` |
 | `canaries` | `{file, files?: {kind: file}, every: 20, window: 10, minSamples: 5, minAccuracy: 0.6, probe: 3}` |
 | `answerFormats` | `{kind: regex}`: an answer that does not match breaks the format of its task kind (`(?m)`, `(?i)` prefixes set flags) |
@@ -169,10 +169,22 @@ What happens to each engine:
    `pworker status` shows "THROTTLED since HH:MM, retry at HH:MM" and the last events, to learn the real limit.
    `on` lists the refusals treated so: `rate_limit`, `quota`, and `plan` (a plan refusal that is known to be spurious).
    Give such an engine short `retryAfterMs` and `quotaRetryAfterMs` (e.g. 30000) so its queue is not paused for an hour.
-6. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
+6. **Spending limits.** `until` (an ISO time, or a date: the end of that UTC day) is when a paid period ends: after it
+   no pool uses the engine, with no configuration change. `dailyCap: {calls?, usd?, credits?}` limits what pools spend on
+   it per UTC day: answers, provider-reported dollars, plan credits (Copilot's AI credits). At the cap the engine is
+   skipped like a paused one until the next UTC day; the day's spending is kept in the lane state across restarts.
+   `pworker status` shows "NOT USED: daily cap of N calls reached" or "its period ended", and the day's spending. Both
+   bind pool traffic only, not a direct `/u/<engine>` call.
+
+   ```json
+   "lanes": { "members": {
+     "copilot-strong": { "lanes": 2, "until": "2026-12-31", "dailyCap": { "calls": 150 } },
+     "devin-strong": { "lanes": 2, "dailyCap": { "calls": 200, "usd": 10 } } } }
+   ```
+7. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
    (`{kind, messages, expect: {match?, noMatch?}}`) whose right answer is known. Canaries are never delivered to a
    client. When the share passed over the last `window` canaries falls under `minAccuracy`, the engine is switched off.
-7. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
+8. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
    comes back at one lane when it passes; otherwise its cool-down doubles, up to `maxCooldownMs`. An engine the
    configuration no longer disables starts enabled after a restart.
 
