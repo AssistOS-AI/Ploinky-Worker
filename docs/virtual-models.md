@@ -89,6 +89,30 @@ Tiers: two engines share the judging, ordered fallbacks behind them:
              { "mode": "first", "members": ["devin-fast", "copilot", "paid-api", "gemini"] } ] }
 ```
 
+## A strong judge for hard cases
+
+The regular judge answers every item with a cheap engine. A second virtual model, e.g. `judge-strong`, puts the strongest
+engines the accounts allow (paid models, a subscription that is about to end) behind daily caps and an end date, so
+expensive judgment is spent only where it changes an outcome. Use it for:
+
+- **items the regular judge still rejects after the repair rounds**, before they are dropped or left as open cases: a
+  stronger reader decides whether the item is wrong or the judge was;
+- **disputed items**: the rule checks and the judge disagree, or two engines gave different verdicts;
+- **spot-checks of the regular judge**: a small random sample of its verdicts (e.g. 2-5%) re-judged, to measure how
+  often it errs over time.
+
+It is not for bulk judging: its caps would stop the work. When its engines are capped, ended or down, the request falls
+to the regular engines behind it (or fails with `onAllDown: "fail"`).
+
+```json
+"judge-strong": { "kind": "pool", "maxTries": 6, "onAllDown": "fail", "taskKind": "verdict",
+  "tiers": [ { "mode": "spread", "members": ["subscription-strong", "plan-strong"] },
+             { "mode": "first", "members": ["devin-strong", "devin-fast"] } ] },
+"lanes": { "members": {
+  "subscription-strong": { "lanes": 2, "until": "2026-12-31", "dailyCap": { "calls": 40 } },
+  "plan-strong": { "lanes": 2, "dailyCap": { "usd": 2 } } } }
+```
+
 ## Routes: a purpose served by a pool
 
 `routes` in the priorities file (else in the configuration) maps purpose patterns (header `x-pworker-purpose`) to a pool,
