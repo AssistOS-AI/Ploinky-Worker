@@ -27,7 +27,8 @@ test('prefixes: block hashes chain, shared blocks, families, the explicit header
   assert.equal(sharedBlocks(prefixBlocks('x'.repeat(1000), 100), prefixBlocks('x'.repeat(500) + 'y'.repeat(500), 100)), 5);
   assert.equal(prefixOf(chat('s', 'u'), { header: 'judge-v2' }).family, prefixOf(chat('other', 'x'), { header: 'judge-v2' }).family);
   assert.equal(prefixOf({ input: 'embedding' }), null);
-  assert.deepEqual(timingsOf({ timings: { prompt_n: 10, cache_n: 90, prompt_ms: 5.5 } }), { promptN: 10, cacheN: 90, promptMs: 5.5 });
+  assert.deepEqual(timingsOf({ timings: { prompt_n: 10, cache_n: 90, prompt_ms: 5.5 } }), { promptN: 10, cacheN: 90, promptMs: 5.5, predictedN: null, predictedMs: null });
+  assert.deepEqual(timingsOf({ timings: { prompt_n: 1, cache_n: 0, prompt_ms: 2, predicted_n: 40, predicted_ms: 8000 } }), { promptN: 1, cacheN: 0, promptMs: 2, predictedN: 40, predictedMs: 8000 });
   assert.equal(timingsOf({ usage: {} }), null);
 });
 
@@ -125,7 +126,7 @@ function fakeLlama(slots = 4, ms = 15) {
     s.busy = false;
     const cacheN = shared >> 2, promptN = (text.length >> 2) - cacheN;
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: promptN + cacheN, completion_tokens: 1 }, timings: { prompt_n: promptN, cache_n: cacheN, prompt_ms: promptN / 10 } }));
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: promptN + cacheN, completion_tokens: 1 }, timings: { prompt_n: promptN, cache_n: cacheN, prompt_ms: promptN / 10, predicted_n: 30, predicted_ms: 2000 } }));
   });
   return { server, stats, state };
 }
@@ -146,6 +147,9 @@ test('proxy: placed requests reuse their slot\'s cache far more than the server\
       for (let i = 0; i < 12; i++) for (const [k, f] of families.entries()) bodies.push({ purpose: `fam${k % 2}`, body: chat(f, `item ${i}`) });
       await Promise.all(bodies.map(({ purpose, body }) => fetch(`http://127.0.0.1:${pport}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pworker-purpose': purpose }, body: JSON.stringify(body) }).then((r) => r.json())));
       const view = p.slotCaches.llama.view();
+      // each answer's own decode speed (timings predicted_n / predicted_ms: 30 tokens in 2 s) reaches the limiter, per purpose
+      assert.deepEqual(p.limiters.llama.speedWithin(60_000), { requests: 60, tokens: 1800, per: 15 });
+      assert.equal(p.limiters.llama.byPurpose().fam0.tokensPerSec10m, 15);
       return { fake: fake.stats, view };
     } finally { for (const s of [p.server, fake.server]) { s.close(); s.closeAllConnections?.(); } fs.rmSync(dataDir, { recursive: true, force: true }); }
   };

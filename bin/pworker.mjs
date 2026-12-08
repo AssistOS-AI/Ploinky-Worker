@@ -460,7 +460,7 @@ function formatControlStatus(st) {
     const shares = Object.entries(u.byPurpose ?? {});
     if (shares.length) {
       lines.push(`    per purpose (${u.fairShare ? 'fair share within a priority' : 'fair share off'}; last 10 min):`);
-      for (const [p, x] of shares.sort((a, b) => b[1].running - a[1].running || b[1].queued - a[1].queued)) lines.push(`      ${p}: ${x.running} running (${Math.round(x.runningShare * 100)}%), ${x.queued} queued, ${x.started10m} started (${Math.round(x.startShare * 100)}% of starts), ${x.ended10m} ended${x.priority != null ? `, priority ${x.priority}` : ''}`);
+      for (const [p, x] of shares.sort((a, b) => b[1].running - a[1].running || b[1].queued - a[1].queued)) lines.push(`      ${p}: ${x.running} running (${Math.round(x.runningShare * 100)}%), ${x.queued} queued, ${x.started10m} started (${Math.round(x.startShare * 100)}% of starts), ${x.ended10m} ended${x.tokensPerSec10m != null ? `, ${x.tokensPerSec10m} tokens/s per request` : ''}${x.priority != null ? `, priority ${x.priority}` : ''}`);
     }
     if (srv.slots || srv.metrics) lines.push(`    server: ${srv.slots ? `${srv.slots.busy}/${srv.slots.total} slots busy (all clients)` : 'slots unknown'}${srv.metrics ? `; ${srv.metrics.requestsProcessing ?? '-'} processing, ${srv.metrics.requestsDeferred ?? '-'} deferred; generation ${srv.metrics.predictedTokensPerSecond ?? '-'} tokens/s per request, prompt ${srv.metrics.promptTokensPerSecond ?? '-'} tokens/s` : ''}`);
     if (srv.slotsError || srv.metricsError) lines.push(`    server unreachable: ${srv.slotsError ?? srv.metricsError}`);

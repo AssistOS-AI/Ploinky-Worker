@@ -261,7 +261,7 @@ test('concurrency.lowcap: work below normal is capped first when normal work is 
     assert.equal(r.limiter.lowCap, 1, 'down to minLowSlots');
     const lc = r.s.decisions().filter((d) => d.rule === 'concurrency.lowcap').map((d) => d.action);
     assert.equal(lc[0], 'cap work below 60 at 14 slots');
-    assert.match(r.s.decisions().find((d) => d.rule === 'concurrency.lowcap').reason, /per-request 6 tokens\/s < floor 9\.\d+ \(0.5 x best 19\.\d+\)/);
+    assert.match(r.s.decisions().find((d) => d.rule === 'concurrency.lowcap').reason, /speed 6 tokens\/s per request < target 9\.\d+ \(0.5 x best 19\.\d+\) .*server's per-request rate/);
     await tick(6);
     assert.equal(r.limiter.maxConcurrent, 16, 'normal work alone never cuts the total for its own latency');
     assert.ok(!r.s.decisions().some((d) => d.rule === 'concurrency.latency'));
@@ -279,6 +279,88 @@ test('concurrency.lowcap: work below normal is capped first when normal work is 
     const all = Promise.all([...normal, inter, ...bgJobs]);
     for (let k = 0; k < 200; k++) { for (const q of [bg, nr, ir]) while (q.length) q.shift()(); await sleep(2); }
     await all;
+  } finally { r.close(); }
+});
+
+/** A rig with a learned table (best per-request rate 20 tokens/s at 16: the target is 10) and a tick that moves the server's counters. */
+function lowcapRig(name) {
+  const home = tmp(name);
+  fs.mkdirSync(path.join(home, 'control'), { recursive: true });
+  const at = Date.parse('2026-12-07T12:00:00Z');
+  fs.writeFileSync(path.join(home, 'control', 'capacity.json'), JSON.stringify({ version: 1, fingerprint: null, modes: { alone: { levels: { 15: { agg: 255, per: 17, n: 20, at }, 16: { agg: 320, per: 20, n: 20, at } }, peak: null } } }));
+  const r = rig({ home, config: { concurrency: { minLevel: 14, sampleTicks: 2, probeEveryMinutes: 1e6 } } });
+  r.per = 20;
+  Object.assign(r.m.metrics, { tokensPredictedTotal: 0, tokensPredictedSecondsTotal: 0 });
+  r.tick = async (n) => { for (let i = 0; i < n; i++) { const busy = r.limiter.active; r.m.slots = { total: 16, busy }; r.m.metrics.tokensPredictedSecondsTotal += busy * 15; r.m.metrics.tokensPredictedTotal += r.per * busy * 15; await r.ticks(1); } };
+  // requests that end at once and report their own decode speed (llama.cpp timings: tokens generated, ms generating)
+  r.ended = (k, tokensPerSec, cls = 1) => Promise.all(Array.from({ length: k }, () => r.limiter.schedule(async () => ({ done: true, gen: { n: tokensPerSec * 10, ms: 10_000 } }), null, cls)));
+  r.held = (k, cls, q) => Array.from({ length: k }, () => r.limiter.schedule(() => new Promise((ok) => q.push(ok)), null, cls));
+  r.drain = async (queues, all) => { for (let k = 0; k < 300; k++) { for (const q of queues) while (q.length) q.shift()(); await sleep(2); } await all; };
+  return r;
+}
+
+test('concurrency.lowcap: one higher-priority request at its target speed leaves no slot idle while low work waits', async () => {
+  const r = lowcapRig('sched-low-one');
+  try {
+    await r.ended(3, 14); // higher-priority answers measured at 14 tokens/s per request (target 10)
+    const bg = [], bgJobs = r.held(30, 2, bg);
+    const hi = [], high = r.held(1, 1, hi);
+    await sleep(5);
+    // the state seen live: low work capped at 9 while one higher-priority request runs; the server's mixed rate (6) is below the target
+    r.per = 6;
+    r.limiter.setLowCap(9, 60);
+    for (let k = 0; k < 7; k++) bg.shift()(); // seven low requests end: the cap holds them back, six slots idle
+    await sleep(5);
+    assert.equal(r.limiter.active, 10);
+    await r.tick(6);
+    assert.equal(r.limiter.lowCap, 15, 'every slot the one higher-priority request does not need');
+    await sleep(5);
+    assert.equal(r.limiter.active, 16, 'no idle slot while low work waits');
+    assert.equal(r.limiter.activeBelow(60), 15);
+    const d = r.s.decisions().filter((x) => x.rule === 'concurrency.lowcap').at(-1);
+    assert.equal(d.action, 'cap work below 60 at 15 slots (was 9)');
+    assert.match(d.reason, /speed 14 tokens\/s per request >= target 10 .*3 requests of priority >= 60 ended in .*1 such requests running or queued/);
+    assert.ok(!r.s.decisions().some((x) => x.rule === 'concurrency.lowcap' && /\(was 9\)/.test(x.action) && /< target/.test(x.reason)), 'never shrunk on the mixed server rate');
+    // the higher-priority request ends: the cap goes away
+    hi.shift()();
+    await sleep(5);
+    await r.tick(4);
+    assert.equal(r.limiter.lowCap, null);
+    await r.drain([bg, hi], Promise.all([...bgJobs, ...high]));
+  } finally { r.close(); }
+});
+
+test('concurrency.lowcap: eight slow higher-priority requests cap the low work step by step, and it grows back when they recover', async () => {
+  const r = lowcapRig('sched-low-eight');
+  try {
+    await r.ended(3, 6); // higher-priority answers measured at 6 tokens/s per request (< target 10)
+    const bg = [], bgJobs = r.held(30, 2, bg);
+    await sleep(5);
+    await r.tick(4);
+    assert.equal(r.limiter.lowCap, null, 'no cap without higher-priority work waiting or running');
+    const hi = [], high = r.held(8, 1, hi);
+    r.per = 20; // the server's rate looks fine: the measured speed of the higher-priority requests decides
+    await r.tick(2); // one window
+    assert.equal(r.limiter.lowCap, 14);
+    assert.match(r.s.decisions().find((x) => x.rule === 'concurrency.lowcap').reason, /speed 6 tokens\/s per request < target 10 .*3 requests of priority >= 60 ended/);
+    for (let k = 0; k < 10; k++) bg.shift()();
+    await sleep(5);
+    assert.equal(r.limiter.activeAtLeast(60), 8);
+    for (let k = 0; k < 2; k++) r.limiter.recordGen(60, 'hi', { n: 60, ms: 10_000 }); // two more answers at 6 tokens/s (every slot is busy)
+    await r.tick(4);
+    assert.equal(r.limiter.lowCap, 4, 'step by step below the 8 low requests running: 6, then 4');
+    for (let k = 0; k < 4; k++) bg.shift()(); // running requests are never cancelled: they end on their own
+    await sleep(5);
+    assert.equal(r.limiter.activeBelow(60), 4);
+    assert.ok(r.limiter.active < 16, 'slots are kept free while the higher-priority work is slow');
+    assert.ok(r.limiter.activeBelow(60) <= r.limiter.lowCap);
+    // the higher-priority requests recover: the low work takes every slot they do not need
+    for (let k = 0; k < 10; k++) r.limiter.recordGen(60, 'hi', { n: 200, ms: 10_000 }); // the window holds all the answers of the test (real time): 2300 tokens in 150 s, 15.3 tokens/s
+    await r.tick(2);
+    await sleep(5);
+    assert.equal(r.limiter.lowCap, 8, `16 - 8 higher-priority requests: ${r.limiter.lowCap}`);
+    assert.equal(r.limiter.active, 16);
+    await r.drain([bg, hi], Promise.all([...bgJobs, ...high]));
   } finally { r.close(); }
 });
 
