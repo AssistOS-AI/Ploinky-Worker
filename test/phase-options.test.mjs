@@ -111,6 +111,24 @@ test('fill policy: maxWaitMs bounds the wait; the group goes out at its deadline
   assert.equal(label.reduce((n, c) => n + c.n, 0), 30);
 });
 
+test('fill policy: collectors that wait for each other do not stall until their deadline; the fullest goes out first', async () => {
+  // a task starting at A goes A -> B -> end; one starting at B goes B -> A -> end: each collector could be reached from the other
+  const fill = { minFill: 10, maxWaitMs: 20_000 };
+  const task = {
+    begin: { code: 'this.next(this.input.startsWith("a") ? "A" : "B")' },
+    A: { tier: 'small', batch: true, template: 'A:\n${input}', code: 'this.seenA = true; if (this.seenB) this.end(result); else this.next("B")', ...fill },
+    B: { tier: 'small', batch: true, template: 'B:\n${input}', code: 'this.seenB = true; if (this.seenA) this.end(result); else this.next("A")', ...fill },
+  };
+  const calls = [], w = new Pworker({ client: echoClient({ calls, answer: (x) => x }), config: config() });
+  for (const input of ['a1', 'a2', 'b1']) w.enqueue(task, { input });
+  const t0 = Date.now(), rows = await w.flush();
+  assert.ok(rows.every((r) => r.ok), JSON.stringify(rows.map((r) => r.error)));
+  assert.ok(Date.now() - t0 < 3000, `no wait for the deadline (${Date.now() - t0} ms)`);
+  const sizes = calls.map((c) => [c.o.prompt.split('\n')[0], c.n]);
+  assert.deepEqual(sizes[0], ['A:', 2], 'the fullest collector first');
+  assert.deepEqual(sizes[1], ['B:', 3], 'B waited for the tasks of A');
+});
+
 test('onInvalid: fail (default), unanswerable (the task ends with a record), or a phase (the task continues with this.invalidAnswer)', async () => {
   const base = { tier: 'small', batch: true, template: 'Say:\n${input}', validate: 'if (result === "BAD") return "bad word";', code: 'this.end(result)' };
   const run = async (extra, more = {}) => {

@@ -259,7 +259,9 @@ How a batched call works:
 - Items missing from an answer, and invalid ones, are asked again in a smaller group, then alone.
 - An answer that is cut or unreadable is split in halves and asked again, down to single items.
 - A later phase sees rows arrive one by one. `minFill` (default: `maxItems`) and `maxWaitMs` (default 30 s) let it
-  wait for a full call.
+  wait for a full call. It waits only while another row could still reach the phase; when every row waits in some
+  group (phases that lead to each other, such as judge and repair), the fullest group goes out at once. So a long
+  `maxWaitMs` (minutes, longer than a model call) is safe: the groups fill, and the tail never stalls until a deadline.
 
 On engines that limit the request rate (see [rate pacing](cli-upstreams.md#lanes)) batching is also what keeps the work
 moving: the rate counts requests, so ten items in one request get ten times the work through. `pworker status` shows
