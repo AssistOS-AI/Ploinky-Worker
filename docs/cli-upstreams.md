@@ -15,8 +15,8 @@ Code: `lib/cli-upstream.mjs`, `lib/pool.mjs`. Tests (fake clients, no real clien
 | Field | Meaning |
 | --- | --- |
 | `kind` | `"cli"` |
-| `adapter` | `copilot`, `opencode`, `devin`, `vibe`, or `command` (any program; see below) |
-| `command` | The program; default `copilot`, `opencode2`, `devin`, `vibe` |
+| `adapter` | `copilot`, `opencode`, `devin`, `vibe`, `agy`, or `command` (any program; see below) |
+| `command` | The program; default `copilot`, `opencode2`, `devin`, `vibe`, `agy` |
 | `model` | The model the client runs. A request that names another model (a client written for another server) gets this one |
 | `models` | `{alias: model}`: one upstream per model, named `<provider>-<alias>`, each with its own queue and limits |
 | `perModel` | `{alias: {limits, timeoutMs, ...}}`: fields of one expanded upstream |
@@ -54,6 +54,7 @@ fields are not passed to the clients; the clients do not offer them.
 | `opencode` (OpenCode 2.0 preview) | `opencode2 run --standalone -m <provider/model> --format json <prompt>` | the configuration (`OPENCODE_CONFIG_CONTENT`) denies every tool that reads, writes, runs or fetches; never `--auto` | tokens and cost from the `step_finish` events |
 | `devin` | `devin --model <m> --permission-mode normal --export <f> -p --prompt-file <f>` | normal mode approves only read-only tools; the prompt asks for none; tool calls are counted | tokens from the export, priced with `price`; the session is removed after the call |
 | `vibe` (Mistral Vibe CLI; DeepSeek models) | `vibe -p --prompt-file <f> --model <m> --thinking low --max-turns 1 --max-price <cap> --output text --output-dir <d> --trust` | `--enabled-tools none`, one turn | tokens and cost from `export.json`; `price` when it reports 0 |
+| `agy` (Google's agent CLI; Gemini models) | `agy -p <prompt> --model <m> --mode plan --sandbox --output-format json --print-timeout <s>` | plan mode, sandboxed terminal, no `--dangerously-skip-permissions`: a tool request is refused; extra turns are counted as tool calls | tokens from the JSON result; the saved conversation is removed after the call |
 | `command` | `command` with `args` | up to the program | none |
 
 Notes from the setup of 2026-12-08:
@@ -143,6 +144,10 @@ A pool is one name for several engines. Each engine is still addressable alone (
 | `answerFormats`, `agreeKeys` | As in `lanes`, for this pool only |
 | `maxTries` | Engines tried for one request (default 3) |
 | `onSplit` | consensus without an arbiter answer: `error` (409 `agreement_split`, default) or `first` |
+| `spill` | `first` and `confirm`: a member whose lanes are all busy yields to the next one with a free lane (default `true`; `false` keeps the order strictly) |
+| `spillMembers` | Only the first n members take spilled or overflow work; later ones (capped late fallbacks) serve only when those failed or are off |
+| `rounds`, `retryPauseMs` | A round in which every member failed is tried again after the pause, up to `rounds` rounds (default 1, 15 s) |
+| `waitWhenDownMs` | While every member is off (disabled, paused by a rate limit, out of quota) the request waits up to this long for one to come back, instead of going to the fallback at once (default 0) |
 
 The modes:
 
@@ -252,3 +257,16 @@ In a phase, the same options are request options:
 `fallback` and `overflowMs` set the two headers; `taskKind` and `agree` set `x-pworker-task-kind` and `x-pworker-agree`
 (they matter when the phase's tier, or its fallback, is a pool). A tier may also name a pool directly:
 `"judge-free": [{"upstream": "free-pool", "model": "free-pool"}]`.
+
+## Jobs that finish by themselves
+
+`pworker job run --purpose P [--name N] [--priority C] [--cwd DIR] [--out FILE[,FILE]] -- COMMAND [ARGS...]` registers a job
+and starts the command (no shell) detached, under a small runner process. The command gets `SOP_LLM_JOB` and `PWORKER_JOB`
+(the job id), so its model requests count on the job and wait while it is paused; its output goes to
+`<home>/control/data/<id>/command.log`. The runner finishes the job with the exit code (0 completed, else failed) and stops the
+command when the job is cancelled.
+
+`pworker job wait ID [ID ...] | --all [--timeout SECONDS]` blocks, without printing, until the jobs ended (`--all`: every job
+running when it was called), then prints per job its state, rows, requests, the engines that served it with their errors,
+cost and credits, its outputs and log. Exit code 0 all completed, 1 a job failed or was cancelled, 4 timeout, 6 unknown id.
+Run it as a background command to be woken exactly when the work ends.
