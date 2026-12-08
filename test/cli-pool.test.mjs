@@ -1,0 +1,271 @@
+// Upstreams of kind `cli` (lib/cli-upstream.mjs) and `pool` (lib/pool.mjs), with fake command-line clients: a node script that
+// answers by its model name. No real client is run.
+import './home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createProxy, normalizeConfig } from '../lib/core.mjs';
+import { promptOf, classify, expandCliProviders, ADAPTERS } from '../lib/cli-upstream.mjs';
+import { canaryPasses, agreementKey } from '../lib/pool.mjs';
+import { validateTask } from '../lib/pworker/task.mjs';
+
+const dir = mkdtempSync(join(tmpdir(), 'pworker-cli-'));
+const FLAG = join(dir, 'liar-fixed');
+// The fake client: argv = [promptFile, model]. Models: good (judges WRONGCASE as wrong), liar (always ok), noformat, limited, broken, slow.
+const FAKE = join(dir, 'fake-cli.mjs');
+writeFileSync(FAKE, `
+import { readFileSync, existsSync } from 'node:fs';
+const [file, model] = process.argv.slice(2);
+const p = readFileSync(file, 'utf8');
+const wrong = p.includes('WRONGCASE');
+if (model === 'limited') { process.stderr.write('Error: rate limit exceeded, try again later'); process.exit(1); }
+if (model === 'broken') { process.stderr.write('internal error'); process.exit(3); }
+if (model === 'nologin') { process.stderr.write('You are not logged in. Please log in.'); process.exit(1); }
+if (model === 'slow') await new Promise((r) => setTimeout(r, 400));
+if (model === 'noformat') { console.log('I think it is probably fine.'); process.exit(0); }
+const liar = model === 'liar' && !existsSync(${JSON.stringify(FLAG)});
+console.log('1 g1 ok');
+console.log(wrong && !liar ? '1 GOAL wrong none it says nothing' : '1 GOAL ok');
+`);
+// Fake opencode and copilot: they print what the real clients print.
+const FAKE_OC = join(dir, 'fake-opencode.mjs');
+writeFileSync(FAKE_OC, `
+const args = process.argv.slice(2), prompt = args.at(-1), m = args[args.indexOf('-m') + 1];
+const cfg = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}');
+const ev = (o) => console.log(JSON.stringify(o));
+if (m === 'x/limited') { ev({ type: 'error', error: { type: 'unknown', message: 'Rate limit exceeded: free tier, try again in 60s' } }); process.exit(0); }
+ev({ type: 'step_start', part: { type: 'step-start' } });
+ev({ type: 'text', part: { messageID: 'm1', type: 'text', text: 'denied=' + Object.keys(cfg.permission || {}).length + ' ' + (prompt.includes('Do not use any tools') ? 'notools' : 'tools') + ' model=' + m } });
+ev({ type: 'step_finish', part: { type: 'step-finish', cost: 0.0012, tokens: { input: 100, output: 7, reasoning: 3, cache: { read: 40, write: 0 } } } });
+`);
+const FAKE_CP = join(dir, 'fake-copilot.mjs');
+writeFileSync(FAKE_CP, `
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const f = args[args.indexOf('--usage-output-file') + 1];
+if (!args.includes('--available-tools=')) { console.log('TOOLS ON'); process.exit(0); }
+writeFileSync(f, JSON.stringify({ totalNanoAiu: 33050000, totalPremiumRequestCost: 1, tokenDetails: { input: { tokenCount: 3280 }, cache_read: { tokenCount: 20 }, output: { tokenCount: 5 } } }));
+console.log('Blue');
+`);
+
+const fakeUp = (model, extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', '{model}'], model, workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
+const listen = (server) => new Promise((res) => server.listen(0, '127.0.0.1', () => res(server.address().port)));
+const chat = (base, path, content, headers = {}, extra = {}) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'whatever', messages: [{ role: 'user', content }], ...extra }) });
+const canaryFile = join(dir, 'canaries.jsonl');
+writeFileSync(canaryFile, [
+  { kind: 'goal-judge', messages: [{ role: 'user', content: 'canary WRONGCASE' }], expect: { match: '(?m)GOAL wrong' } },
+  { kind: 'goal-judge', messages: [{ role: 'user', content: 'canary fine' }], expect: { noMatch: 'wrong' } },
+].map((x) => JSON.stringify(x)).join('\n') + '\n');
+
+async function setup(upstreams, { control = null, extra = {} } = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'pworker-clid-'));
+  const config = { defaultUpstream: Object.keys(upstreams)[0], upstreams, policy: { allowedPurposes: ['*'] }, ...extra };
+  const p = createProxy({ config, env: {}, dataDir, cacheDir: dataDir + '-cache', control });
+  const port = await listen(p.server);
+  const close = async () => { p.server.close(); p.server.closeAllConnections?.(); rmSync(dataDir, { recursive: true, force: true }); rmSync(dataDir + '-cache', { recursive: true, force: true }); };
+  return { base: `http://127.0.0.1:${port}`, p, dataDir, close };
+}
+const records = (d) => readdirSync(d).filter((f) => f.endsWith('.jsonl')).flatMap((f) => readFileSync(join(d, f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+
+test('prompt of the messages, error classes, model expansion', () => {
+  assert.equal(promptOf([{ role: 'user', content: 'hi' }]), 'hi');
+  assert.equal(promptOf([{ role: 'system', content: 'S' }, { role: 'user', content: [{ type: 'text', text: 'U' }] }]), 'S\n\nU');
+  assert.match(promptOf([{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }]), /USER:\na\n\nASSISTANT:\nb\n\nUSER:\nc/);
+  assert.equal(classify('429 Too Many Requests'), 'rate_limit');
+  assert.equal(classify('Error: not logged in'), 'auth');
+  assert.equal(classify('segfault'), 'failed');
+  const ups = expandCliProviders({ oc: { kind: 'cli', adapter: 'opencode', models: { a: 'p/a', b: 'p/b' }, perModel: { b: { limits: { maxConcurrent: 4 } } } }, other: { baseUrl: 'x' } });
+  assert.deepEqual(Object.keys(ups).sort(), ['oc', 'oc-a', 'oc-b', 'other']);
+  assert.equal(ups['oc-b'].model, 'p/b'); assert.equal(ups['oc-b'].limits.maxConcurrent, 4); assert.equal(ups.oc.model, 'p/a');
+  const n = normalizeConfig({ providers: { oc: { kind: 'cli', adapter: 'opencode', models: { a: 'p/a' } } } });
+  assert.equal(n.upstreams['oc-a'].noKey, true); assert.equal(n.upstreams['oc-a'].baseUrl, 'cli://oc-a'); assert.equal(n.upstreams['oc-a'].timeoutMs, 300000);
+  assert.ok(ADAPTERS.copilot && ADAPTERS.opencode && ADAPTERS.devin);
+});
+
+test('cli upstream: OpenAI answer, stream, usage logged, rate limit is a 429, a failure a 502, not logged in a 401', async () => {
+  const t = await setup({ good: fakeUp('good'), limited: fakeUp('limited', { retryAfterMs: 7000 }), broken: fakeUp('broken'), nologin: fakeUp('nologin') });
+  try {
+    const r = await chat(t.base, '/u/good/v1/chat/completions', 'judge WRONGCASE');
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.choices[0].finish_reason, 'stop');
+    assert.match(j.choices[0].message.content, /GOAL wrong/);
+    assert.equal(j.model, 'good');
+    const s = await chat(t.base, '/u/good/v1/chat/completions', 'fine', {}, { stream: true });
+    assert.match(s.headers.get('content-type'), /event-stream/);
+    assert.match(await s.text(), /GOAL ok[\s\S]*\[DONE\]/);
+    const l = await chat(t.base, '/u/limited/v1/chat/completions', 'x');
+    assert.equal(l.status, 429); assert.equal(l.headers.get('retry-after'), '7');
+    assert.equal((await chat(t.base, '/u/broken/v1/chat/completions', 'x')).status, 502);
+    assert.equal((await chat(t.base, '/u/nologin/v1/chat/completions', 'x')).status, 401);
+    const recs = records(t.dataDir);
+    assert.ok(recs.some((x) => x.upstream === 'good' && x.status === 200));
+    assert.ok(recs.some((x) => x.upstream === 'limited' && x.status === 429));
+    const h = await (await fetch(t.base + '/health')).json();
+    assert.equal(h.upstreams.good.kind, 'cli');
+  } finally { await t.close(); }
+});
+
+test('opencode and copilot adapters: tools denied, plain answer, tokens, cost and credits', () => {
+  const oc = ADAPTERS.opencode, cp = ADAPTERS.copilot;
+  const spec = oc.build({ up: {}, model: 'opencode/m', prompt: 'P' });
+  assert.deepEqual(spec.args.slice(0, 4), ['run', '--standalone', '-m', 'opencode/m']);
+  assert.equal(spec.args.at(-1), 'P');
+  const perm = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT).permission;
+  for (const tool of ['read', 'edit', 'bash', 'webfetch', 'question']) assert.equal(perm[tool], 'deny');
+  assert.ok(!spec.args.includes('--auto'));
+  const out = [{ type: 'text', part: { messageID: 'a', text: 'thinking aloud' } }, { type: 'step_finish', part: { cost: 0.001, tokens: { input: 10, output: 2, reasoning: 1, cache: { read: 4 } } } },
+    { type: 'text', part: { messageID: 'b', text: 'FINAL' } }, { type: 'step_finish', part: { cost: 0.002, tokens: { input: 20, output: 3, cache: { read: 0 } } } }].map((x) => JSON.stringify(x)).join('\n');
+  const p = oc.parse({ stdout: out, stderr: '', code: 0 });
+  assert.equal(p.text, 'FINAL'); assert.deepEqual(p.usage, { in: 30, out: 6, cached: 4 }); assert.equal(p.usd, 0.003);
+  const e = oc.parse({ stdout: JSON.stringify({ type: 'error', error: { message: 'Rate limit exceeded' } }), stderr: '', code: 0 });
+  assert.equal(e.error.kind, 'rate_limit');
+  const cs = cp.build({ up: {}, model: 'mai-code-2-flash', prompt: 'Q', dir });
+  assert.ok(cs.args.includes('--available-tools=')); assert.ok(!cs.args.some((a) => /allow-all|yolo/.test(a)));
+  writeFileSync(join(dir, 'usage.json'), JSON.stringify({ totalNanoAiu: 33050000, totalPremiumRequestCost: 1, tokenDetails: { input: { tokenCount: 3280 }, cache_read: { tokenCount: 20 }, output: { tokenCount: 5 } } }));
+  const c = cp.parse({ stdout: 'Blue\n', stderr: '', code: 0, dir, up: { creditUsd: 0.01 } });
+  assert.equal(c.text, 'Blue'); assert.equal(c.credits, 0.03305); assert.deepEqual(c.usage, { in: 3300, out: 5, cached: 20 }); assert.ok(Math.abs(c.usd - 0.0003305) < 1e-12);
+});
+
+test('opencode and copilot through the proxy with fake clients', async () => {
+  // a wrapper command: node <fake script> <adapter args>
+  const wrap = (script) => { const f = join(dir, `wrap-${Math.random().toString(36).slice(2)}.sh`); writeFileSync(f, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 }); return f; };
+  const t = await setup({
+    oc: { kind: 'cli', adapter: 'opencode', command: wrap(FAKE_OC), workdir: dir, models: { a: 'x/a', limited: 'x/limited' }, retry: { max: 0 } },
+    cp: { kind: 'cli', adapter: 'copilot', command: wrap(FAKE_CP), workdir: dir, model: 'mai-code-2-flash', creditUsd: 0.01 },
+  });
+  try {
+    const r = await chat(t.base, '/u/oc-a/v1/chat/completions', 'hello');
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.match(j.choices[0].message.content, /^denied=\d+ notools model=x\/a$/);
+    assert.equal(j.usage.prompt_tokens, 100); assert.equal(j.usage.completion_tokens, 10); assert.equal(j.usage.cost, 0.0012);
+    assert.equal((await chat(t.base, '/u/oc-limited/v1/chat/completions', 'hello')).status, 429);
+    const c = await chat(t.base, '/u/cp/v1/chat/completions', 'sky?');
+    assert.equal(c.status, 200);
+    assert.equal((await c.json()).choices[0].message.content, 'Blue');
+    const rec = records(t.dataDir).find((x) => x.upstream === 'cp');
+    assert.equal(rec.credit_cost, 0.03305); assert.ok(rec.usd > 0);
+    const oca = records(t.dataDir).find((x) => x.upstream === 'oc-a');
+    assert.equal(oca.usd, 0.0012);
+  } finally { await t.close(); }
+});
+
+const FORMAT = { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' };
+test('pool: spreads over members, disables a member that breaks the format or hits a rate limit, retries elsewhere', async () => {
+  const t = await setup({
+    a: fakeUp('good'), b: fakeUp('good'), nf: fakeUp('noformat'), rl: fakeUp('limited'),
+    pool: { kind: 'pool', timers: false, members: [{ upstream: 'a', lanes: 2 }, { upstream: 'b', lanes: 2 }, { upstream: 'nf' }, { upstream: 'rl' }], answerFormats: FORMAT, health: { maxFormatFailures: 2 }, lanes: { start: 2 } },
+  });
+  try {
+    const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => chat(t.base, '/u/pool/v1/chat/completions', `item ${i} WRONGCASE`, { 'x-pworker-task-kind': 'goal-judge' })));
+    for (const r of answers) { assert.equal(r.status, 200); assert.match((await r.json()).choices[0].message.content, /GOAL wrong/); assert.match(r.headers.get('x-pworker-pool-member'), /^(a|b)$/); }
+    const st = (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool;
+    const m = Object.fromEntries(st.members.map((x) => [x.upstream, x]));
+    assert.equal(m.rl.enabled, false); assert.match(m.rl.reason, /rate limited/);
+    assert.equal(m.nf.enabled, false); assert.match(m.nf.reason, /answer format/);
+    assert.ok(m.a.served > 0 && m.b.served > 0, 'both good members served');
+  } finally { await t.close(); }
+});
+
+test('pool: quality bars per task kind route only to members above the bar', async () => {
+  const t = await setup({
+    hi: fakeUp('good'), lo: fakeUp('good'),
+    pool: { kind: 'pool', timers: false, members: [{ upstream: 'hi', quality: { 'goal-judge': 0.9 } }, { upstream: 'lo', quality: { 'goal-judge': 0.5, refs: 0.9 } }], bars: { 'goal-judge': 0.8 } },
+  });
+  try {
+    for (let i = 0; i < 4; i++) assert.equal((await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'goal-judge' })).headers.get('x-pworker-pool-member'), 'hi');
+    const r = await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'unknown-kind' });
+    assert.equal(r.status, 200);
+  } finally { await t.close(); }
+});
+
+test('pool: canaries catch a drifting member, a test after the cool-down brings it back', async () => {
+  rmSync(FLAG, { force: true });
+  const t = await setup({
+    good: fakeUp('good'), liar: fakeUp('liar'),
+    pool: { kind: 'pool', timers: false, members: ['good', 'liar'], answerFormats: FORMAT, canaries: { file: canaryFile, every: 1, window: 4, minSamples: 4, minAccuracy: 0.75, probe: 4 }, health: { cooldownMs: 1 } },
+  });
+  try {
+    for (let i = 0; i < 24; i++) await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'goal-judge' });
+    let liar;
+    for (let k = 0; k < 50; k++) { liar = (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool.members.find((m) => m.upstream === 'liar'); if (!liar.enabled) break; await new Promise((r) => setTimeout(r, 50)); }
+    assert.equal(liar.enabled, false); assert.match(liar.reason, /canary accuracy/);
+    writeFileSync(FLAG, 'fixed');
+    // the probe passes only when every canary kind is answered right: canaries are random, so a few ticks may be needed
+    const health = async () => (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool.members.find((m) => m.upstream === 'liar');
+    for (let k = 0; k < 5 && !(await health()).enabled; k++) { await new Promise((r) => setTimeout(r, 5)); await t.p.pools.pool.tick(); }
+    assert.equal((await health()).enabled, true);
+  } finally { rmSync(FLAG, { force: true }); await t.close(); }
+});
+
+test('pool: two members must agree; a split is decided by a third; no majority is a 409', async () => {
+  rmSync(FLAG, { force: true });
+  const t = await setup({
+    g1: fakeUp('good'), g2: fakeUp('good'), liar: fakeUp('liar'),
+    pool: { kind: 'pool', timers: false, members: ['g1', 'liar', 'g2'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
+    duo: { kind: 'pool', timers: false, members: ['g1', 'liar'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
+  });
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await chat(t.base, '/u/pool/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-agree': '2' });
+      assert.equal(r.status, 200);
+      assert.match((await r.json()).choices[0].message.content, /GOAL wrong/);
+      assert.match(r.headers.get('x-pworker-agreement'), /^2\/(2|3)$/);
+    }
+    const s = await chat(t.base, '/u/duo/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-agree': '2' });
+    assert.equal(s.status, 409);
+    assert.equal((await s.json()).error.type, 'agreement_split');
+  } finally { await t.close(); }
+});
+
+test('request fallback: a dead or held upstream sends the request to the pool; overflow too', async () => {
+  const dead = http.createServer(); const deadPort = await listen(dead); dead.close();
+  const holds = { busy: ['gpu window'] };
+  const control = { admit: async () => ({ ok: true, heldMs: 0 }), holds: () => holds, onRecord() {}, levelOf: () => null, purposeOf: () => null };
+  const slow = http.createServer((req, res) => { setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content: 'slow answer' }, finish_reason: 'stop' }] })); }, 300); });
+  const slowPort = await listen(slow);
+  const t = await setup({
+    dead: { baseUrl: `http://127.0.0.1:${deadPort}`, noKey: true, retry: { max: 0, max5xx: 0 } },
+    busy: { baseUrl: `http://127.0.0.1:${slowPort}`, noKey: true, limits: { maxConcurrent: 1 } },
+    a: fakeUp('good'),
+    pool: { kind: 'pool', timers: false, members: ['a'] },
+  }, { control });
+  try {
+    const r = await chat(t.base, '/u/dead/v1/chat/completions', 'x', { 'x-pworker-fallback-to': 'pool' });
+    assert.equal(r.status, 200, await r.clone().text()); assert.equal(r.headers.get('x-pworker-pool-member'), 'a');
+    const n = await chat(t.base, '/u/dead/v1/chat/completions', 'x');
+    assert.equal(n.status, 502, 'without the header there is no fallback');
+    const h = await chat(t.base, '/u/busy/v1/chat/completions', 'x', { 'x-pworker-fallback-to': 'pool', 'x-pworker-wait-for-capacity': '1' });
+    assert.equal(h.status, 200); assert.equal(h.headers.get('x-pworker-pool-member'), 'a', 'a held upstream goes to the fallback at once');
+    delete holds.busy;
+    const plain = await chat(t.base, '/u/busy/v1/chat/completions', 'x', { 'x-pworker-fallback-to': 'pool' });
+    assert.equal((await plain.json()).choices[0].message.content, 'slow answer', 'a healthy upstream answers itself');
+    // overflow: one slot, busy; a request that may wait at most 50 ms goes to the pool
+    await chat(t.base, '/u/busy/v1/chat/completions', 'x'); // a latency to measure the queue with
+    const first = chat(t.base, '/u/busy/v1/chat/completions', 'x');
+    await new Promise((r) => setTimeout(r, 30));
+    const second = chat(t.base, '/u/busy/v1/chat/completions', 'x', { 'x-pworker-fallback-to': 'pool', 'x-pworker-overflow-ms': '50', 'x-pworker-wait-for-capacity': '1' });
+    const [f, o] = await Promise.all([first, second]);
+    assert.equal(f.status, 200); assert.equal(o.headers.get('x-pworker-pool-member'), 'a');
+  } finally { await t.close(); slow.close(); slow.closeAllConnections?.(); }
+});
+
+test('phase request options: fallback, overflowMs, taskKind, agree', () => {
+  validateTask({ begin: { tier: 'small', template: 'x ${a}', request: { fallback: 'free-pool', overflowMs: 30000, taskKind: 'goal-judge', agree: 2 } } });
+  assert.throws(() => validateTask({ begin: { tier: 'small', template: 'x ${a}', request: { agree: 5 } } }), /agree/);
+  assert.throws(() => validateTask({ begin: { tier: 'small', template: 'x ${a}', request: { fallback: 'a b' } } }), /fallback/);
+});
+
+test('canary expectations and agreement keys', () => {
+  assert.equal(canaryPasses('1 GOAL wrong none', { match: '(?m)GOAL wrong' }), true);
+  assert.equal(canaryPasses('1 GOAL ok', { match: '(?m)GOAL wrong' }), false);
+  assert.equal(canaryPasses('1 g1 ok\n1 GOAL ok', { noMatch: 'wrong' }), true);
+  assert.equal(agreementKey('1 g1 ok\n1 GOAL Wrong merged', '(?m)^\\d+ GOAL (ok|wrong)'), 'wrong');
+  assert.equal(agreementKey('  A  b ', null), 'a b');
+});
