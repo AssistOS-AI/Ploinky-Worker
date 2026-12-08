@@ -28,6 +28,12 @@ if (model === 'throttle2') {
   const f = ${JSON.stringify(join(dir, 'thr-count'))}; const n = existsSync(f) ? Number(readFileSync(f, 'utf8')) : 0; w(f, String(n + 1));
   if (n < 2) { process.stderr.write('Error: Agent error: Your daily usage quota has been exhausted.'); process.exit(1); }
 }
+if (model === 'resetsoon') {
+  // a short-window rate limit that names its reset time, once
+  const { writeFileSync: w } = await import('node:fs');
+  const f = ${JSON.stringify(join(dir, 'reset-count'))}; const n = existsSync(f) ? Number(readFileSync(f, 'utf8')) : 0; w(f, String(n + 1));
+  if (n < 1) { process.stderr.write('Error: Agent error: Reached request rate limit. Your limit will reset in 1 second (at 13:46 UTC).'); process.exit(1); }
+}
 if (model === 'limited') { process.stderr.write('Error: rate limit exceeded, try again later'); process.exit(1); }
 if (model === 'broken') { process.stderr.write('internal error'); process.exit(3); }
 if (model === 'nologin') { process.stderr.write('You are not logged in. Please log in.'); process.exit(1); }
@@ -536,6 +542,19 @@ test('throttle: a quota refusal of a throttled engine is retried on the same eng
     assert.equal(st.enabled, true); assert.equal(st.lanes, 1, 'one lane less per throttle event');
     assert.equal(st.throttle_events.length, 2); assert.match(st.throttle_events[0].text, /quota/);
     assert.equal(st.throttled, null, 'not throttled after it answered');
+  } finally { await t.close(); }
+});
+
+test('throttle: a refusal that names a reset time shorter than the backoff step is retried at that time', async () => {
+  rmSync(join(dir, 'reset-count'), { force: true });
+  const t = await setup({ th: fakeUp('resetsoon', { retryAfterMs: 50 }), p: { kind: 'pool', mode: 'first', members: ['th'], onAllDown: 'fail' } },
+    { extra: { lanes: { timers: false, members: { th: { lanes: 2, throttle: { backoffMs: [60_000], jitter: 0, budgetMs: 120_000 } } } } } });
+  try {
+    const t0 = Date.now();
+    const r = await chat(t.base, '/u/p/v1/chat/completions', 'x');
+    assert.equal(r.status, 200); assert.equal(r.headers.get('x-pworker-upstream'), 'th');
+    const ms = Date.now() - t0;
+    assert.ok(ms >= 1900 && ms < 20_000, `retried after the named reset (2 s), not the 60 s step: ${ms} ms`);
   } finally { await t.close(); }
 });
 
