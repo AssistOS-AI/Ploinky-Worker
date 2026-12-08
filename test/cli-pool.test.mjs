@@ -302,6 +302,19 @@ test('pool modes: first keeps order; consensus asks the arbiter on a split and r
   } finally { await t.close(); }
 });
 
+test('pool mode overflow: the first member while it has a free lane, the next one takes the rest', async () => {
+  const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
+  const t = await setup({ main: slowUp(), extra1: slowUp(), w: { kind: 'pool', mode: 'overflow', members: ['main', 'extra1'] } },
+    { extra: { lanes: { timers: false, start: 2, members: { main: { lanes: 2 }, extra1: { lanes: 2 } } } } });
+  try {
+    const one = await chat(t.base, '/u/w/v1/chat/completions', 'x');
+    assert.equal(one.headers.get('x-pworker-upstream'), 'main');
+    const rs = await Promise.all(Array.from({ length: 4 }, () => chat(t.base, '/u/w/v1/chat/completions', 'x')));
+    const by = rs.map((r) => r.headers.get('x-pworker-upstream')).sort();
+    assert.deepEqual(by, ['extra1', 'extra1', 'main', 'main']);
+  } finally { await t.close(); }
+});
+
 test('consensus per line: only the differing lines go to the arbiter', async () => {
   rmSync(FLAG, { force: true });
   const t = await setup({
@@ -342,10 +355,12 @@ test('routes: a purpose goes to its engine chain; the named upstream is the last
     const r = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'judge-goals' });
     assert.equal(r.headers.get('x-pworker-pool-member'), 'g1');
     assert.equal(r.headers.get('x-pworker-pool'), 'route:judge-*');
+    assert.equal(r.headers.get('x-pworker-upstream'), 'g1', 'the engine that answered');
     const o = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'other' });
     assert.equal(o.status, 200); assert.equal(o.headers.get('x-pworker-pool'), null, 'a purpose without a route goes where it was sent');
     const d = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'dead-x' });
     assert.equal(d.status, 200, 'a route whose engines fail falls back to the upstream the client named');
+    assert.equal(d.headers.get('x-pworker-upstream'), 'local');
     assert.match((await d.json()).choices[0].message.content, /GOAL ok/);
   } finally { await t.close(); }
 });

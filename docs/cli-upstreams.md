@@ -134,7 +134,7 @@ A pool is one name for several engines. Each engine is still addressable alone (
 | --- | --- |
 | `kind` | `"pool"` |
 | `members` | `[{upstream, model?, quality?}]` or upstream names |
-| `mode` | `spread` (default), `first` or `consensus` |
+| `mode` | `spread` (default), `first`, `overflow` or `consensus` |
 | `arbiter` | consensus: the engine that decides a split (default: another member) |
 | `unit` | consensus: `answer` (default), `line`, or `item`; or `{kind: unit}` |
 | `fallback` | `[upstream, ...]` tried in order when no member answered; the request goes there unchanged |
@@ -150,12 +150,15 @@ The modes:
 | --- | --- |
 | `spread` | The engine with the largest free share of its lanes answers; a failed attempt moves to another |
 | `first` | The engines in their order: the first enabled one (an ordered chain, e.g. a writer with a cheaper second) |
+| `overflow` | The engines in their order, the first with a free lane: a main engine, the next ones take only what it cannot; all busy: the least loaded |
 | `consensus` | Two engines answer the same request at once. When their answers agree (`agreeKeys`), that answer is delivered; otherwise the `arbiter` answers too and decides. With `unit: "line"` the arbiter decides only the lines that differ. With `unit: "item"` the agreement key has two groups, (item id)(verdict), e.g. `(?m)^\W*(\d+)\W+GOAL\W+(ok|wrong)`: the arbiter decides only the items whose verdicts differ, and the delivered answer has, per item, the lines (those starting with the item id) of an engine whose verdict won |
 
 Every consensus request is recorded in `<dataDir>/consensus-YYYY-MM-DD.jsonl`: time, pool, purpose, job, task kind,
 a hash of the prompt, each engine's answer (cut at 4,000 characters) and time, the arbiter's, and the outcome
 (`agree`, `arbiter`, `arbiter-lines`, `arbiter-items` with the engine chosen per item, `split`, `single`, `unavailable`).
-Answers carry `x-pworker-pool`, `x-pworker-pool-member` (the engines whose answer was used) and `x-pworker-consensus`.
+Answers carry `x-pworker-pool`, `x-pworker-pool-member` and `x-pworker-upstream` (the engines whose answer was used) and
+`x-pworker-consensus`. Every answer of pworker, pool or not, carries `x-pworker-upstream`: the upstream that answered, so a
+client can record which engine wrote or judged (after a fallback it names the fallback).
 The header `x-pworker-agree: 2|3` asks a pool of any mode for that many agreeing engines.
 
 ## Routes: a purpose served by its engines
