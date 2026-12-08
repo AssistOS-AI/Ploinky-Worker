@@ -161,6 +161,22 @@ Answers carry `x-pworker-pool`, `x-pworker-pool-member` and `x-pworker-upstream`
 client can record which engine wrote or judged (after a fallback it names the fallback).
 The header `x-pworker-agree: 2|3` asks a pool of any mode for that many agreeing engines.
 
+## Virtual models
+
+A request whose `model` names a pool is served by that pool, whatever upstream its URL named (`/u/qwen`, or the generic
+`/v1/chat/completions`); that upstream is the last resort. So a client chooses its engine chain by model name, e.g.
+`sg-judge`, `sg-writer`, with the same OpenAI call. `pworker status` shows each virtual model's calls per engine, mean time,
+failures and cost over 24 hours. Every answer carries `x-pworker-upstream`: the engine(s) whose answer was used.
+
+For a judge with no arbiter, `"unit": "item", "onSplit": "mark", "splitVerdict": "wrong"`: items both engines agree on keep
+that verdict; a split item gets the lines of the engine that answered "wrong" (it is never accepted), and the header
+`x-pworker-split-items` lists the split items.
+
+The adapter `copilot-completion` (`lib/cli-completion.mjs`) reaches GitHub Copilot's code completion through its official
+language server (`server`: the path of `dist/language-server.js`, signed in by the owner; no premium requests): the
+messages become one document and the answer is the last line as completed. The client frames its task as a document.
+`dailyMax` caps a client's calls per UTC day (then 429 `quota_exhausted`), for a paid client kept for rare use.
+
 ## Routes: a purpose served by its engines
 
 `routes` in the priorities file (else `routes` in the configuration) maps purpose patterns to a pool: the name of a
