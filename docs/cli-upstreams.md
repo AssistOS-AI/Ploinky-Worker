@@ -174,7 +174,7 @@ What happens to each engine:
    it per UTC day: answers, provider-reported dollars, plan credits (Copilot's AI credits). At the cap the engine is
    skipped like a paused one until the next UTC day; the day's spending is kept in the lane state across restarts.
    `pworker status` shows "NOT USED: daily cap of N calls reached" or "its period ended", and the day's spending. Both
-   bind pool traffic only, not a direct `/u/<engine>` call.
+   bind pool traffic only, not a direct `/u/<engine>` call (an upstream's own `dailyMax` caps every call to it).
 
    ```json
    "lanes": { "members": {
