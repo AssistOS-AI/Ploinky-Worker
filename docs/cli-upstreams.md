@@ -109,7 +109,7 @@ keeps the state of every engine that a pool or route uses, shared by all of them
 | Field of `lanes` | Meaning |
 | --- | --- |
 | `start`, `max`, `upAfter` | Lanes start at `start` (default 1), double after `upAfter` (4) answers per lane in a row while the engine was full, up to the engine's `lanes` or `max` (8) |
-| `members` | `{upstream: {lanes?, start?, quality?: {kind: score}, enabled?}}`; `enabled: false` keeps an engine off until the configuration changes |
+| `members` | `{upstream: {lanes?, start?, quality?: {kind: score}, enabled?, throttle?}}`; `enabled: false` keeps an engine off until the configuration changes; `throttle`: see below |
 | `health` | `{maxErrors: 3, maxFormatFailures: 3, cooldownMs: 600000, rateLimitCooldownMs: 300000, authCooldownMs: 21600000, probeEveryMs: 60000, maxCooldownMs: 21600000}` |
 | `canaries` | `{file, files?: {kind: file}, every: 20, window: 10, minSamples: 5, minAccuracy: 0.6, probe: 3}` |
 | `answerFormats` | `{kind: regex}`: an answer that does not match breaks the format of its task kind (`(?m)`, `(?i)` prefixes set flags) |
@@ -128,10 +128,20 @@ What happens to each engine:
    switches it off for `quotaRetryAfterMs`; a plan or login refusal for `authCooldownMs`; `maxErrors` failures in a row or
    `maxFormatFailures` answers in a row that break the kind's `answerFormats` for `cooldownMs`. A paused or off engine is
    skipped by every pool.
-5. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
+5. **Throttling** (engines with `throttle` in `lanes.members`). Some services refuse with "rate limit" or "quota used up"
+   for a short while and recover quickly. For such an engine a refusal is throttling, not a reason to switch it off: the
+   same request is asked again on the same engine after growing pauses with jitter (`backoffMs`, default 30 s, 1, 2, 5,
+   10 min, `jitter` 25%), the engine loses one lane per event and gets one back after every `restoreAfter` (5) answers in a
+   row, up to its configured lanes. Only when it is still refused after `budgetMs` (15 min) is it switched off for
+   `cooldownMs` (10 min) and the request moves to the next engine. A throttled engine is never "down" for fail-fast.
+   Each event is kept with its time, status, text and the lanes it had (`throttle_events`, the last `keepEvents`), and
+   `pworker status` shows "THROTTLED since HH:MM, retry at HH:MM" and the last events, to learn the real limit.
+   `on` lists the refusals treated so: `rate_limit`, `quota`, and `plan` (a plan refusal that is known to be spurious).
+   Give such an engine short `retryAfterMs` and `quotaRetryAfterMs` (e.g. 30000) so its queue is not paused for an hour.
+6. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
    (`{kind, messages, expect: {match?, noMatch?}}`) whose right answer is known. Canaries are never delivered to a
    client. When the share passed over the last `window` canaries falls under `minAccuracy`, the engine is switched off.
-6. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
+7. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
    comes back at one lane when it passes; otherwise its cool-down doubles, up to `maxCooldownMs`. An engine the
    configuration no longer disables starts enabled after a restart.
 
@@ -144,7 +154,8 @@ Example:
 {
   "lanes": {
     "start": 4, "max": 4,
-    "members": { "devin-fast": { "lanes": 4 }, "devin-strong": { "lanes": 4 }, "copilot": { "lanes": 2 }, "gemini": { "lanes": 4 } },
+    "members": { "devin-fast": { "lanes": 4, "throttle": { "on": ["rate_limit", "quota", "plan"], "backoffMs": [30000, 60000, 120000, 300000, 600000], "budgetMs": 900000 } },
+                 "devin-strong": { "lanes": 4, "throttle": true }, "copilot": { "lanes": 2 }, "gemini": { "lanes": 4 } },
     "canaries": { "file": "/path/to/canaries-verdict.jsonl", "every": 20 },
     "answerFormats": { "verdict": "(?m)^\\W*\\d+\\W+VERDICT\\W+(ok|wrong)" },
     "agreeKeys": { "verdict": "(?m)^\\W*(\\d+)\\W+VERDICT\\W+(ok|wrong)" }

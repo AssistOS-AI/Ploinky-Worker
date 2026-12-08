@@ -546,7 +546,11 @@ function formatControlStatus(st) {
     lines.push('', `Lanes (engines behind pools and routes): ${ln.lanes_enabled} enabled lanes, ${ln.canaries} canaries`);
     for (const m of ln.members) {
       const can = Object.entries(m.canary ?? {}).map(([k, c]) => `${k} ${c.accuracy ?? '-'} on ${c.n}`).join(', ');
-      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy${m.paused_until ? `, queue paused by a rate limit until ${m.paused_until}` : ''}` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
+      const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-');
+      const thr = m.throttled ? `, THROTTLED since ${hhmm(m.throttled.since)} (${m.throttled.events} events), retry at ${hhmm(m.throttled.retry_at)}` : '';
+      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy${thr}${!thr && m.paused_until ? `, queue paused by a rate limit until ${m.paused_until}` : ''}` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
+      // the last throttle events, to learn the real limit of the engine
+      for (const e of (m.throttle_events ?? []).slice(-3)) lines.push(`      throttle ${e.at} (${e.lanes} lanes): ${e.status}${e.type ? ' ' + e.type : ''} ${String(e.text).slice(0, 140)}`);
     }
     for (const p of [...(ln.pools ?? []), ...(ln.routes ?? [])]) lines.push(`  pool ${p.name} (${p.mode}): ${p.members.join(', ')}${p.arbiter ? `; arbiter ${p.arbiter}` : ''}${p.fallback?.length ? `; fallback ${p.fallback.join(', ')}` : ''}; ${p.lanes_enabled} lanes on`);
   }

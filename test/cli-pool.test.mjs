@@ -22,6 +22,12 @@ const [file, model] = process.argv.slice(2);
 const p = readFileSync(file, 'utf8');
 const wrong = p.includes('WRONGCASE');
 if (model === 'quota') { process.stderr.write('Error: Agent error: Your daily usage quota has been exhausted.'); process.exit(1); }
+if (model === 'throttle2') {
+  // a quota refusal on the first two calls, then answers (a throttler that recovers)
+  const { writeFileSync: w } = await import('node:fs');
+  const f = ${JSON.stringify(join(dir, 'thr-count'))}; const n = existsSync(f) ? Number(readFileSync(f, 'utf8')) : 0; w(f, String(n + 1));
+  if (n < 2) { process.stderr.write('Error: Agent error: Your daily usage quota has been exhausted.'); process.exit(1); }
+}
 if (model === 'limited') { process.stderr.write('Error: rate limit exceeded, try again later'); process.exit(1); }
 if (model === 'broken') { process.stderr.write('internal error'); process.exit(3); }
 if (model === 'nologin') { process.stderr.write('You are not logged in. Please log in.'); process.exit(1); }
@@ -516,4 +522,32 @@ test('onAllDown fail: every engine down ends the request at once with all_engine
     const again = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-job': job.id }, { model: 'v' });
     assert.notEqual(again.status, 200);
   } finally { await t.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test('throttle: a quota refusal of a throttled engine is retried on the same engine after a pause, one lane less, logged', async () => {
+  rmSync(join(dir, 'thr-count'), { force: true });
+  const t = await setup({ th: fakeUp('throttle2', { quotaRetryAfterMs: 50, retryAfterMs: 50 }), other: fakeUp('good'),
+    p: { kind: 'pool', mode: 'first', members: ['th', 'other'], onAllDown: 'fail' } },
+    { extra: { lanes: { timers: false, start: 3, members: { th: { lanes: 3, throttle: { backoffMs: [100, 200], jitter: 0, budgetMs: 60_000 } }, other: { lanes: 2 } } } } });
+  try {
+    const r = await chat(t.base, '/u/p/v1/chat/completions', 'x');
+    assert.equal(r.status, 200); assert.equal(r.headers.get('x-pworker-upstream'), 'th', 'the same engine answered after its throttling');
+    const st = (await laneStates(t.base)).th;
+    assert.equal(st.enabled, true); assert.equal(st.lanes, 1, 'one lane less per throttle event');
+    assert.equal(st.throttle_events.length, 2); assert.match(st.throttle_events[0].text, /quota/);
+    assert.equal(st.throttled, null, 'not throttled after it answered');
+  } finally { await t.close(); }
+});
+
+test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
+  const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
+    { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });
+  try {
+    const t0 = Date.now();
+    const r = await chat(t.base, '/u/p/v1/chat/completions', 'x');
+    assert.equal(r.status, 200); assert.equal(r.headers.get('x-pworker-upstream'), 'g');
+    assert.ok(Date.now() - t0 >= 300, 'the throttled engine was asked again for its budget first');
+    const q = (await laneStates(t.base)).q;
+    assert.equal(q.enabled, false); assert.match(q.reason, /throttled for/);
+  } finally { await t.close(); }
 });
