@@ -498,3 +498,22 @@ test('spillMembers: busy work spills only among the first members; a late fallba
     assert.equal(q.headers.get('x-pworker-upstream'), 'late');
   } finally { await t.close(); }
 });
+
+test('onAllDown fail: every engine down ends the request at once with all_engines_down and fails its job', async () => {
+  const { createControl } = await import('../lib/control.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'pworker-down-'));
+  const control = createControl({ home });
+  const t = await setup({ local: fakeUp('good'), q: fakeUp('quota'), br: fakeUp('broken'),
+    v: { kind: 'pool', mode: 'first', members: ['q', 'br'], onAllDown: 'fail', rounds: 2, retryPauseMs: 50 } }, { control, extra: { lanes: { timers: false } } });
+  try {
+    const job = control.create({ purpose: 'test:down' });
+    const r = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-job': job.id }, { model: 'v' });
+    assert.equal(r.status, 503);
+    const e = await r.json();
+    assert.equal(e.error.type, 'all_engines_down'); assert.match(e.error.message, /q off \(.*quota/);
+    assert.equal(control.get(job.id).state, 'failed'); assert.match(control.get(job.id).error, /all engines down/);
+    // a later request of the failed job is refused, not sent
+    const again = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-job': job.id }, { model: 'v' });
+    assert.notEqual(again.status, 200);
+  } finally { await t.close(); rmSync(home, { recursive: true, force: true }); }
+});
