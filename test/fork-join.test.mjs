@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Pworker, reachableFrom } from '../lib/pworker/task.mjs';
+import { Pworker, reachableFrom, parseTaskSource } from '../lib/pworker/task.mjs';
 import { createControl } from '../lib/control.mjs';
 import { createWorkflowRunner } from '../lib/workflow-jobs.mjs';
 
@@ -55,6 +55,23 @@ test('fork/join: a row forks one child per wire, judges them in one batch, repai
   assert.deepEqual(r.state.children.map((c) => c.value.status), ['ok', 'repaired', 'ok', 'repaired']);
   assert.equal(r.steps, 2, 'the parent ran two phases: the fork and the join');
   assert.equal(r.responses.length, 6, "the children's model calls are listed on the parent");
+});
+
+test('fork/join: the circuit example of docs/workflows.md runs as written (an unjudged wire is listed, not fatal)', async () => {
+  const doc = fs.readFileSync(new URL('../docs/workflows.md', import.meta.url), 'utf8');
+  const block = doc.slice(doc.indexOf('#### Example: judge and repair each wire')).match(/`````markdown\n([\s\S]*?)`````/)[1];
+  const task = parseTaskSource(block, '.md');
+  const client = mockClient();
+  const judge = client.json;
+  // the judge cannot answer for the wire "x?" (an invalid verdict, also when asked alone)
+  client.json = async (o) => { const r = await judge(o); if (o.tier === 'judge') for (const [k, v] of Object.entries(r.json.results)) if (batchInputs(o).find((x) => x.id === k).input === 'x?') r.json.results[k] = { verdict: 'maybe' }; return r; };
+  const chat = client.chat;
+  client.chat = async (o) => (o.tier === 'judge' && lastLine(o) === 'x?' ? { ok: true, status: 200, text: '{"verdict": "maybe"}' } : chat(o));
+  const w = new Pworker({ client, config: config() });
+  w.enqueue(task, { id: 'c1', circuit: { name: 'n', wires: ['a-b', 'b-bad', 'x?', 'c-d'] } });
+  const [r] = await w.flush();
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(r.value, { id: 'c1', circuit: { name: 'n', wires: ['a-b', 'b-good', 'x?', 'c-d'] }, repaired: 1, problems: [{ wire: 2, reason: 'verdict must be ok or wrong' }] });
 });
 
 test('fork/join: children of different rows share the batched calls; each child keeps its own state and sees `with` values', async () => {
