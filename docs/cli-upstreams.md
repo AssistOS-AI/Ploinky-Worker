@@ -117,6 +117,15 @@ agent running as an Agent Client Protocol server (JSON-RPC over stdio) and sends
 }
 ```
 
+#### Sessions left on disk
+
+Agents save every session on disk. pworker deletes each session it creates: `devin -p` sessions with `devin rm --force
+<id>`, `agy` conversations with `agy conversations clean`, ACP sessions with `session/delete` when the agent offers it
+(Devin does). ACP session ids are recorded in `<home>/data/acp-sessions/<engine>.json` until the agent confirms the
+deletion, so the sessions of a killed or crashed process are deleted by the next one. Only sessions pworker created are
+touched. Copilot offers no session deletion (`session/close` only, and no CLI command), so its saved sessions grow;
+`pworker status` shows the size of each agent's sessions and logs on disk.
+
 #### Reused sessions
 
 By default each request gets a new session. With `sessions: {reuse: true}` a request whose fixed part (its system or

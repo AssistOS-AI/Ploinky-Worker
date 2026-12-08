@@ -552,6 +552,13 @@ function formatControlStatus(st) {
       // the last throttle events, to learn the real limit of the engine
       for (const e of (m.throttle_events ?? []).slice(-3)) lines.push(`      throttle ${e.at} (${e.lanes} lanes): ${e.status}${e.type ? ' ' + e.type : ''} ${String(e.text).slice(0, 140)}`);
     }
+    // the disk the command-line agents keep (their saved sessions grow with every call; pworker deletes the sessions it creates)
+    const sizeOf = (f) => { try { const st = fs.statSync(f); if (!st.isDirectory()) return st.size; return fs.readdirSync(f).reduce((n, x) => n + sizeOf(path.join(f, x)), 0); } catch { return 0; } };
+    const hm = process.env.HOME || '';
+    const mb = (fs_) => `${Math.round(fs_.reduce((n, f) => n + sizeOf(path.join(hm, f)), 0) / 1048576)} MB`;
+    const cliDisk = [['devin', ['.local/share/devin/cli/sessions.db', '.local/share/devin/cli/sessions.db-wal', '.local/share/devin/cli/session_locks'], ['.local/share/devin/cli/logs']],
+      ['copilot', ['.copilot/session-state', '.copilot/session-store.db'], ['.copilot/logs']]].filter(([, a]) => a.some((f) => fs.existsSync(path.join(hm, f))));
+    if (cliDisk.length) lines.push(`  CLI agents on disk: ${cliDisk.map(([n, a, l]) => `${n} sessions ${mb(a)}, logs ${mb(l)}`).join('; ')}`);
     for (const p of [...(ln.pools ?? []), ...(ln.routes ?? [])]) lines.push(`  pool ${p.name} (${p.mode}): ${p.members.join(', ')}${p.arbiter ? `; arbiter ${p.arbiter}` : ''}${p.fallback?.length ? `; fallback ${p.fallback.join(', ')}` : ''}; ${p.lanes_enabled} lanes on`);
   }
   const vms = Object.entries(st.virtualModels24h ?? {});
