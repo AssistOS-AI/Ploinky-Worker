@@ -483,7 +483,7 @@ function formatControlStatus(st) {
     const p = j.progress, r = j.rates, s = j.stats;
     const queue = Object.entries(j.queue ?? {}).map(([u, q]) => `${u}: ${q.active} running, ${q.queued} queued${q.position ? ` (first at position ${q.position})` : ''}`).join('; ');
     lines.push(`  ${j.id} ${j.state.toUpperCase()} priority ${j.level ?? j.priority} ${j.name} [${j.kind}]${j.pausedBy?.length ? ` paused by ${j.pausedBy.join(', ')}` : ''}`);
-    lines.push(`    progress ${fmtNum(p.done)}${p.total != null ? `/${fmtNum(p.total)}` : ''} done, ${fmtNum(p.failed)} failed; rate ${r.rowsPerMin ?? '-'} rows/min, ${r.outTokensPerSec ?? '-'} output tokens/s`);
+    lines.push(`    progress ${fmtNum(p.done)}${p.total != null ? `/${fmtNum(p.total)}` : ''} done, ${fmtNum(p.failed)} failed${p.subtasks ? `; subtasks ${fmtNum(p.subtasks.done)}/${fmtNum(p.subtasks.total)} done, ${fmtNum(p.subtasks.failed)} failed` : ''}; rate ${r.rowsPerMin ?? '-'} rows/min, ${r.outTokensPerSec ?? '-'} output tokens/s`);
     lines.push(`    requests ${fmtNum(s.requests)} (${fmtNum(s.cacheHits)} cache hits, ${fmtNum(s.errors)} errors), tokens in ${fmtNum(s.inTokens)} out ${fmtNum(s.outTokens)}${s.usd ? `, $${s.usd.toFixed(4)}` : ''}${j.held ? `; ${j.held} requests held: ${j.heldReason}` : ''}${queue ? `; ${queue}` : ''}`);
     if (s.lastError) lines.push(`    last error ${s.lastErrorAt}: ${s.lastError.slice(0, 160)}`);
     if (j.error) lines.push(`    ${j.error}`);
@@ -548,7 +548,7 @@ function formatControlStatus(st) {
       const can = Object.entries(m.canary ?? {}).map(([k, c]) => `${k} ${c.accuracy ?? '-'} on ${c.n}`).join(', ');
       const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-');
       const thr = m.throttled ? `, THROTTLED since ${hhmm(m.throttled.since)} (${m.throttled.events} events), retry at ${hhmm(m.throttled.retry_at)}` : '';
-      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy${m.limited ? `, NOT USED: ${m.limited}` : ''}${m.today ? `, today ${m.today.calls} calls${m.today.usd ? ` $${m.today.usd.toFixed(2)}` : ''}${m.today.credits ? ` ${m.today.credits.toFixed(1)} credits` : ''}` : ''}${m.until ? `, until ${m.until.slice(0, 10)}` : ''}${thr}${!thr && m.paused_until ? `, queue paused by a rate limit until ${m.paused_until}` : ''}` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
+      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy${m.limited ? `, NOT USED: ${m.limited}` : ''}${m.today ? `, today ${m.today.calls} calls${m.today.usd ? ` $${m.today.usd.toFixed(2)}` : ''}${m.today.credits ? ` ${m.today.credits.toFixed(1)} credits` : ''}` : ''}${m.until ? `, until ${m.until.slice(0, 10)}` : ''}${m.rate ? `, paced ${m.rate.per_minute ?? 'unlearned'}/min (account ${m.rate.account}, ${m.rate.sent_last_minute} in the last minute)` : ''}${m.items_per_request ? `, ${m.items_per_request} items a request` : ''}${thr}${!thr && m.paused_until ? `, queue paused by a rate limit until ${m.paused_until}` : ''}` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
       // the last throttle events, to learn the real limit of the engine
       for (const e of (m.throttle_events ?? []).slice(-3)) lines.push(`      throttle ${e.at} (${e.lanes} lanes): ${e.status}${e.type ? ' ' + e.type : ''} ${String(e.text).slice(0, 140)}`);
     }
@@ -751,7 +751,7 @@ async function jobWait(c) {
     const engines = Object.entries(s.byUpstream ?? {}).map(([u, b]) => `${u} ${b.ok}/${b.requests}${b.errors ? ` (${b.errors} failed)` : ''}${b.credits ? `, ${b.credits} credits` : ''}`).join('; ') || 'none';
     const dir = path.join(home, 'control', 'data', id);
     console.log(`${id} ${j.name}: ${j.state}${pending.has(id) ? ' (timeout: still running)' : ''} after ${mins} min` +
-      `\n  rows: ${p.done ?? 0} done, ${p.failed ?? 0} failed${p.total != null ? ` of ${p.total}` : ''}; requests: ${s.ok ?? 0} answered, ${s.errors ?? 0} failed, ${s.cacheHits ?? 0} from the cache; cost $${(s.usd ?? 0).toFixed(4)}` +
+      `\n  rows: ${p.done ?? 0} done, ${p.failed ?? 0} failed${p.total != null ? ` of ${p.total}` : ''}${p.subtasks ? `; subtasks: ${p.subtasks.done} done, ${p.subtasks.failed} failed of ${p.subtasks.total}` : ''}; requests: ${s.ok ?? 0} answered, ${s.errors ?? 0} failed, ${s.cacheHits ?? 0} from the cache; cost $${(s.usd ?? 0).toFixed(4)}` +
       `\n  engines: ${engines}` +
       (j.error ? `\n  error: ${j.error}` : '') +
       (j.outputs?.length ? `\n  outputs: ${j.outputs.join(', ')}` : '') +

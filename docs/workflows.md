@@ -103,6 +103,11 @@ How a batched call works:
 - A later phase sees rows arrive one by one. `minFill` (default: `maxItems`) and `maxWaitMs` (default 30 s) let it
   wait for a full call.
 
+On engines that limit the request rate (see [rate pacing](cli-upstreams.md#lanes)) batching is also what keeps the work
+moving: the rate counts requests, so ten items in one request get ten times the work through. `pworker status` shows
+each engine's items per request. On agent engines with reused sessions ([acp adapter](cli-upstreams.md#reused-sessions))
+the shared prefix sent as a system message is primed once per session, and each later request carries only its list.
+
 With an explicit `maxItems`, pworker uses that size. Without it, a phase with a `calibrate` block measures the size
 that keeps answers as good as single calls. Reference:
 [Batching within one model request](../PWORKER.md#batching-within-one-model-request).

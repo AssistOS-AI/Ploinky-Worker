@@ -586,6 +586,24 @@ test('neverModels: a forbidden model is never created nor called, whatever a pro
   } finally { await t.close(); }
 });
 
+test('rate pacing: engines of one account share an even rate; a refusal teaches the rate and keeps the lanes', async () => {
+  rmSync(join(dir, 'reset-count'), { force: true });
+  const t = await setup({ a: fakeUp('good'), b: fakeUp('good'), r: fakeUp('resetsoon', { retryAfterMs: 50 }),
+    p: { kind: 'pool', mode: 'spread', members: ['a', 'b'] }, q: { kind: 'pool', mode: 'first', members: ['r'], onAllDown: 'fail' } },
+    { extra: { lanes: { timers: false, start: 3, members: { a: { lanes: 3, rate: { account: 'acc', perMinute: 300 } }, b: { lanes: 3, rate: { account: 'acc' } },
+      r: { lanes: 3, start: 3, rate: { min: 5 }, throttle: { backoffMs: [60_000], jitter: 0, budgetMs: 120_000 } } } } } });
+  try {
+    const t0 = Date.now();
+    await Promise.all([1, 2, 3, 4, 5].map((k) => chat(t.base, '/u/p/v1/chat/completions', 'x' + k)));
+    assert.ok(Date.now() - t0 >= 750, `5 requests at 300 a minute over two engines of one account take 0.8 s: ${Date.now() - t0} ms`);
+    const r = await chat(t.base, '/u/q/v1/chat/completions', 'y');
+    assert.equal(r.status, 200);
+    const st = (await laneStates(t.base)).r;
+    assert.equal(st.lanes, 3, 'lanes stay fixed under rate pacing'); assert.equal(st.rate.per_minute, 5, 'learned: below the requests of the last minute, at least min');
+    assert.equal((await laneStates(t.base)).a.rate.account, 'acc'); assert.equal((await laneStates(t.base)).a.items_per_request, 1);
+  } finally { await t.close(); }
+});
+
 test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
   const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
     { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });
@@ -614,11 +632,12 @@ function handle(m) {
   else if (m.method === 'session/set_mode') send({ jsonrpc: '2.0', id: m.id, result: {} });
   else if (m.method === 'session/delete') send({ jsonrpc: '2.0', id: m.id, result: {} });
   else if (m.method === 'session/prompt') {
-    const sessionId = m.params.sessionId, pid = 1000 + (++n);
+    const sessionId = m.params.sessionId, pid = 1000 + (++n), ptxt = m.params.prompt[0].text;
+    const echo = ptxt.includes('ECHO') ? ' ' + (ptxt.includes('RULESBLOCK') ? 'primed' : 'next') : '';
     waits.set(pid, (r) => {
       const denied = r.result?.outcome?.outcome === 'cancelled';
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Info: tools off' } } } });
-      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok ' + model + ' ' + sessionId + (denied ? ' denied' : ' ALLOWED') } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok ' + model + ' ' + sessionId + (denied ? ' denied' : ' ALLOWED') + echo } } } });
       send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } } });
     });
     send({ jsonrpc: '2.0', id: pid, method: 'session/request_permission', params: { sessionId, options: [{ optionId: 'allow', kind: 'allow_once' }] } });
@@ -637,6 +656,23 @@ test('acp adapter: warm processes, a new session per request, permission request
     assert.equal(two.x_cli.warm_process_requests, 2); assert.equal(two.x_cli.permissions_denied, 1);
     const bad = await chat(t.base, '/u/w/v1/chat/completions', 'x');
     assert.equal(bad.status, 502); assert.match((await bad.json()).error.message, /runs model other, not wrongmodel/);
+  } finally { await t.close(); }
+});
+
+test('acp adapter: session reuse primes a session once per fixed part, then sends only the items, within its turn budget', async () => {
+  const up = { kind: 'cli', adapter: 'acp', command: process.execPath, args: [FAKE_ACP, '--model', '{model}'], sessionMode: 'ask', ignoreChunk: '^Info: ', model: 'm1', workdir: dir,
+    limits: { maxConcurrent: 1 }, retry: { max: 0, max5xx: 0 }, sessions: { reuse: true, maxTurns: 3 } };
+  const t = await setup({ a: up });
+  const rules = 'RULESBLOCK ' + 'r'.repeat(1200);
+  const ask = async (item, sys = rules) => (await (await fetch(t.base + '/u/a/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'system', content: sys }, { role: 'user', content: 'ECHO ' + item }] }) })).json());
+  try {
+    const got = [];
+    for (const k of [1, 2, 3, 4]) got.push((await ask('item' + k)).choices[0].message.content);
+    assert.deepEqual(got, ['ok m1 s1 denied primed', 'ok m1 s1 denied next', 'ok m1 s1 denied next', 'ok m1 s2 denied primed'], 'primed once, reused, a fresh session after maxTurns');
+    const other = await ask('x', 'RULESBLOCK other ' + 'o'.repeat(1200));
+    assert.equal(other.choices[0].message.content, 'ok m1 s3 denied primed', 'another fixed part primes its own session');
+    assert.equal(other.x_cli.session_turn, 1);
   } finally { await t.close(); }
 });
 

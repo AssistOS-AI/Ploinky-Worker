@@ -117,6 +117,24 @@ agent running as an Agent Client Protocol server (JSON-RPC over stdio) and sends
 }
 ```
 
+#### Reused sessions
+
+By default each request gets a new session. With `sessions: {reuse: true}` a request whose fixed part (its system or
+developer messages, at least `minPrefixChars`, 1000) is the same as an earlier one's goes to a process that keeps a
+session primed with it: the first request sends the fixed part once, with a note that every list is independent and must
+be answered only from the instructions and its own content; later requests send only their items ("Next list ..."). One
+session per process (so per lane); a process whose kept session has another fixed part ends it first.
+
+| `sessions` field | Meaning |
+| --- | --- |
+| `reuse` | `true` to reuse (default `false`) |
+| `maxTurns` | Answers per session (default 20), then a fresh session is primed |
+| `maxContextTokens` | A turn whose input reached this (default 70000) ends the session after its answer |
+| `primeNote`, `nextNote` | The texts that open a session's first list and every later one |
+
+The session is not compacted: a summary of earlier lists would carry them into later answers; it is ended and primed
+again instead. A failed turn ends its session. Clients mark the fixed part by sending it as a system message.
+
 ### Adding an adapter
 
 An adapter is an entry of `ADAPTERS` in `lib/cli-upstream.mjs` with three parts:
@@ -170,7 +188,22 @@ What happens to each engine:
    `pworker status` shows "THROTTLED since HH:MM, retry at HH:MM" and the last events, to learn the real limit.
    `on` lists the refusals treated so: `rate_limit`, `quota`, and `plan` (a plan refusal that is known to be spurious).
    Give such an engine short `retryAfterMs` and `quotaRetryAfterMs` (e.g. 30000) so its queue is not paused for an hour.
-6. **Spending limits.** `until` (an ISO time, or a date: the end of that UTC day) is when a paid period ends: after it
+6. **Rate pacing** (engines with `rate` in `lanes.members`). When a provider limits the request rate (Devin: "Reached
+   request rate limit ... reset in N seconds"), fewer lanes do not help; fewer requests a minute do. The requests of all
+   engines with the same `rate.account` are spaced evenly at the account's rate, whatever lane they come from; the lanes
+   stay fixed. The rate is learned: a refusal sets it to `below` (0.85) times the requests sent in the minute before it
+   (at least `min`, 2) and holds the account until the reset the refusal names; after `raiseAfterMs` (10 min) without a
+   refusal it rises by `raise` (10%), up to `max` (120). `perMinute` gives a starting rate; without it the account runs
+   unpaced until its first refusal. An engine with `rate` loses no lanes on throttle events (the lane lowering above is
+   only for engines without pacing). The learned rates are kept in the lane state and shown in `pworker status`
+   ("paced 40/min (account devin-free, 37 in the last minute)"), with each engine's items per request (from the
+   `x-pworker-batch-size` header that batched requests carry): the rate counts requests, so each should carry a list.
+
+   ```json
+   "devin-swe2": { "lanes": 8, "rate": { "account": "devin-free" }, "throttle": { "on": ["rate_limit"] } },
+   "devin-flash": { "lanes": 8, "rate": { "account": "devin-free" }, "throttle": { "on": ["rate_limit"] } }
+   ```
+7. **Spending limits.** `until` (an ISO time, or a date: the end of that UTC day) is when a paid period ends: after it
    no pool uses the engine, with no configuration change. `dailyCap: {calls?, usd?, credits?}` limits what pools spend on
    it per UTC day: answers, provider-reported dollars, plan credits (Copilot's AI credits). At the cap the engine is
    skipped like a paused one until the next UTC day; the day's spending is kept in the lane state across restarts.
@@ -182,10 +215,10 @@ What happens to each engine:
      "copilot-strong": { "lanes": 2, "until": "2026-12-31", "dailyCap": { "calls": 150 } },
      "devin-strong": { "lanes": 2, "dailyCap": { "calls": 200, "usd": 10 } } } }
    ```
-7. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
+8. **Canaries.** After every `every` answers, an engine gets one canary in the background: a line of the canary file
    (`{kind, messages, expect: {match?, noMatch?}}`) whose right answer is known. Canaries are never delivered to a
    client. When the share passed over the last `window` canaries falls under `minAccuracy`, the engine is switched off.
-8. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
+9. **Return.** Every `probeEveryMs`, an engine past its cool-down gets `probe` canaries (or one short health prompt). It
    comes back at one lane when it passes; otherwise its cool-down doubles, up to `maxCooldownMs`. An engine the
    configuration no longer disables starts enabled after a restart.
 
