@@ -30,6 +30,7 @@ Code: `lib/cli-upstream.mjs`, `lib/pool.mjs`. Tests (fake clients, no real clien
 | `thinking`, `maxPricePerCall` | Adapter `vibe`: the reasoning level (default `low`) and the price cap of one call (default 0.5 USD) |
 | `creditUsd` | USD per reported credit (copilot's AI credits); without it only the credits are recorded |
 | `retryAfterMs` | The wait given with a rate-limit refusal that names none (default 60000) |
+| `quotaRetryAfterMs` | The wait after a used-up daily quota ("daily usage quota has been exhausted", answered as 429 `quota_exhausted`; default 3600000) |
 | `args`, `env` | Adapter `command`: the arguments, with `{prompt}`, `{promptFile}` and `{model}` replaced; extra environment |
 
 Answers and errors:

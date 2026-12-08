@@ -21,6 +21,7 @@ import { readFileSync, existsSync } from 'node:fs';
 const [file, model] = process.argv.slice(2);
 const p = readFileSync(file, 'utf8');
 const wrong = p.includes('WRONGCASE');
+if (model === 'quota') { process.stderr.write('Error: Agent error: Your daily usage quota has been exhausted.'); process.exit(1); }
 if (model === 'limited') { process.stderr.write('Error: rate limit exceeded, try again later'); process.exit(1); }
 if (model === 'broken') { process.stderr.write('internal error'); process.exit(3); }
 if (model === 'nologin') { process.stderr.write('You are not logged in. Please log in.'); process.exit(1); }
@@ -176,6 +177,20 @@ test('pool: spreads over members, disables a member that breaks the format or hi
     assert.equal(m.rl.enabled, false); assert.match(m.rl.reason, /rate limited/);
     assert.equal(m.nf.enabled, false); assert.match(m.nf.reason, /answer format/);
     assert.ok(m.a.served > 0 && m.b.served > 0, 'both good members served');
+  } finally { await t.close(); }
+});
+
+test('a used-up daily quota is a 429 quota_exhausted with a long retry-after, and switches the lane off', async () => {
+  const t = await setup({ q: fakeUp('quota'), g: fakeUp('good'), pool: { kind: 'pool', members: ['q', 'g'], mode: 'first' } }, { extra: { lanes: { timers: false } } });
+  try {
+    // through the pool first (a direct call would pause q's queue for the hour, and the pool would then skip it unasked)
+    const r = await chat(t.base, '/u/pool/v1/chat/completions', 'x');
+    assert.equal(r.status, 200); assert.equal(r.headers.get('x-pworker-pool-member'), 'g');
+    const q = (await laneStates(t.base)).q;
+    assert.equal(q.enabled, false); assert.match(q.reason, /quota is used up/);
+    assert.ok(Date.parse(q.disabled_until) - Date.now() > 3000_000);
+    const recs = readFileSync(join(t.dataDir, readdirSync(t.dataDir).find((f) => f.startsWith('requests-'))), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(recs.some((x) => x.upstream === 'q' && x.status === 429 && /quota_exhausted/.test(String(x.error))));
   } finally { await t.close(); }
 });
 

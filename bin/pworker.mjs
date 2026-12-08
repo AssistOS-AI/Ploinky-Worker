@@ -544,7 +544,7 @@ function formatControlStatus(st) {
     lines.push('', `Lanes (engines behind pools and routes): ${ln.lanes_enabled} enabled lanes, ${ln.canaries} canaries`);
     for (const m of ln.members) {
       const can = Object.entries(m.canary ?? {}).map(([k, c]) => `${k} ${c.accuracy ?? '-'} on ${c.n}`).join(', ');
-      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
+      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy${m.paused_until ? `, queue paused by a rate limit until ${m.paused_until}` : ''}` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
     }
     for (const p of [...(ln.pools ?? []), ...(ln.routes ?? [])]) lines.push(`  pool ${p.name} (${p.mode}): ${p.members.join(', ')}${p.arbiter ? `; arbiter ${p.arbiter}` : ''}${p.fallback?.length ? `; fallback ${p.fallback.join(', ')}` : ''}; ${p.lanes_enabled} lanes on`);
   }
