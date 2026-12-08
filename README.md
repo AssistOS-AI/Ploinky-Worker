@@ -11,6 +11,27 @@ Run the test suite with `npm test`.
 The proxy can also be the scheduler of a machine's local-LLM and GPU work: durable jobs with pause, resume and cancel, numeric priorities declared in one file, `pworker wait` and `pworker events`, GPU windows, allow-listed host operations and a rule-based GPU scheduler. See "Control plane" in [PWORKER.md](PWORKER.md).
 
 
+## Engines, virtual models and jobs
+
+pworker can drive AI command-line clients that are installed and logged in on the machine (GitHub Copilot CLI and its
+code completion, Devin, Google's agent CLI `agy`, Mistral Vibe, OpenCode, or any command) as engines, without agency: one
+prompt, no tools, the text answer as an OpenAI chat completion. Each engine runs in lanes (requests at once) with health
+rules, known-answer canaries, rate-limit and quota handling, automatic switch-off and return.
+
+A pool gives an ordered list of engines one name, used as the `model` of an ordinary OpenAI request: a **virtual model**
+(e.g. `judge`: a strong engine judges, a second confirms what it accepted; `writer`: two engines share the load; capped
+paid clients only when the others fail). Routes send a purpose, or a task kind within it, to a pool.
+
+A **job** is a batch of requests that finishes by itself: `pworker job run -- COMMAND` for a script, `pworker job batch`
+for a JSONL of requests, and one blocking `pworker job wait` that returns when the job ends. When every engine of a
+virtual model is down, the request and its job fail at once.
+
+| Page | Covers |
+| --- | --- |
+| [docs/cli-upstreams.md](docs/cli-upstreams.md) | Adapters and how to add one; lanes: parallelism, fillSlots, caps, health, canaries, quotas |
+| [docs/virtual-models.md](docs/virtual-models.md) | Pools and their modes, spill, late capped fallbacks, fail-fast, routes by purpose and task kind |
+| [docs/jobs.md](docs/jobs.md) | `job run`, `job batch`, `job wait`, progress, fail-fast |
+
 ## Hardware caps
 
 `localLlm.caps` (optional, in the user or project configuration) declares the hardware that local models may plan for: `ram`, `gpuMemory`, `threads`, `maxContext`, `maxParallel` and `mode` (`refuse` or `fit`).

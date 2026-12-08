@@ -1,0 +1,107 @@
+# Virtual models (pools) and routes
+
+A pool is one name for an ordered list of engines (upstreams; see [engines and lanes](cli-upstreams.md)). A client
+picks a pool by the `model` field of an ordinary OpenAI request, so the pool acts as a **virtual model**: the same call,
+`"model": "judge"` or `"model": "writer"`, is served by that engine chain, whatever upstream the URL names. Each engine
+stays addressable alone (`/u/<engine>`).
+
+Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`.
+
+## A pool
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `"pool"` |
+| `members` | Upstream names in order, or `[{upstream, model?, quality?}]` |
+| `mode` | `spread` (default), `first`, `overflow`, `confirm` or `consensus` |
+| `spill` | `first`, `confirm`: a member whose lanes are all busy yields to the next with a free lane (default `true`); `false` keeps the order strictly |
+| `spillMembers` | Only the first n members take work because others are busy; later members (late, capped fallbacks) serve only when the first n failed or are off |
+| `maxTries` | Engines tried for one request (default 3) |
+| `rounds`, `retryPauseMs` | A round in which every member failed is tried again after the pause, up to `rounds` rounds (default 1, 15 s) |
+| `waitWhenDownMs` | While every member is off (disabled, paused, out of quota) the request waits up to this long for one to return (default 0) |
+| `onAllDown` | `"fail"`: when every member is off or failed after the rounds, the request ends at once with 503 `all_engines_down` (which engines and why) and its job fails (see [jobs](jobs.md)); otherwise the `fallback` chain |
+| `fallback` | `[upstream, ...]` tried in order when no member answered; then the upstream the URL named |
+| `arbiter` | `consensus`: the engine that decides a split (default: another member) |
+| `unit` | `consensus`, `confirm`: `answer` (default), `line` or `item`; or `{kind: unit}` |
+| `acceptVerdict` | `confirm`: the verdict that needs confirming (default `ok`) |
+| `onSplit`, `splitVerdict` | `consensus` without an arbiter answer: `error` (409, default), `first`, or `mark` (a split item gets the lines of the engine that gave `splitVerdict`) |
+| `bars` | `{kind: minimum quality}`: an engine serves a task kind only at or above the bar |
+| `taskKind` | The task kind when the request names none (header `x-pworker-task-kind`) |
+| `answerFormats`, `agreeKeys` | As in `lanes`, for this pool only |
+
+## Modes
+
+| Mode | What it does |
+| --- | --- |
+| `spread` | The engine with the largest free share of its lanes answers; a failed attempt moves to another |
+| `first` | The engines in their order: the first available one. With `spill`, a busy one yields to the next with a free lane |
+| `overflow` | The first engine with a free lane; when all are busy, the one whose queue clears first (requests per lane times its mean answer time) |
+| `confirm` | A judge: the first available engine judges; the items it accepts go to the next available engine to confirm; an item is accepted only when both accept. A rejection is final; an item the second does not confirm is named in `x-pworker-split-items` |
+| `consensus` | Two engines answer at once; agreeing answers (`agreeKeys`) are delivered, a split goes to the `arbiter`. With `unit: "line"` or `"item"` only the differing lines or items are decided |
+
+When every lane of the spill members is busy, a request goes to the member whose queue clears first, so a fast engine
+takes more of the work than a slow one. The mean answer time per engine is shared by all pools.
+
+For `unit: "item"`, the agreement key has two groups, (item id)(verdict), e.g. `(?m)^\W*(\d+)\W+VERDICT\W+(ok|wrong)`;
+an answer's lines starting with an item id belong to that item.
+
+## Answers and accounting
+
+- Every answer of pworker carries `x-pworker-upstream`: the engine(s) whose answer was used (`a,b` for a confirmed or
+  agreed answer). Pool answers also carry `x-pworker-pool`, `x-pworker-pool-member`, `x-pworker-consensus` and, when
+  relevant, `x-pworker-split-items`. Clients record the engine with their result so its outputs can be checked later.
+- Every confirm or consensus request is logged in `<dataDir>/consensus-YYYY-MM-DD.jsonl`: each engine's answer, time and
+  the outcome.
+- `pworker status` shows each virtual model's calls per engine over 24 hours (count, mean time, cost), the lanes, and
+  the cost per purpose split per engine.
+
+## Example: three virtual models with ordered engines
+
+Strong engine judges and a fast one confirms; writers share two engines; capped paid clients and a last-resort engine
+serve only on failure; if everything is down, the request and its job fail at once.
+
+```json
+{
+  "providers": {
+    "judge": { "kind": "pool", "mode": "confirm", "spill": false, "unit": "item", "taskKind": "verdict", "maxTries": 5,
+      "members": ["devin-strong", "devin-fast", "copilot", "paid-api", "gemini"],
+      "rounds": 3, "retryPauseMs": 30000, "waitWhenDownMs": 120000, "onAllDown": "fail" },
+    "writer": { "kind": "pool", "mode": "first", "spillMembers": 2, "maxTries": 5,
+      "members": ["devin-fast", "devin-strong", "copilot", "paid-api"],
+      "rounds": 3, "retryPauseMs": 30000, "waitWhenDownMs": 120000, "onAllDown": "fail" },
+    "fast": { "kind": "pool", "mode": "overflow", "spillMembers": 2,
+      "members": ["devin-fast", "devin-strong", "copilot"], "onAllDown": "fail" },
+    "copilot": { "kind": "cli", "adapter": "copilot", "model": "some-cheap-model", "dailyMax": 100 },
+    "paid-api": { "kind": "cli", "adapter": "vibe", "model": "some-model", "dailyMax": 50 }
+  }
+}
+```
+
+A client then sends `{"model": "judge", "messages": [...]}` to `http://127.0.0.1:18080/v1/chat/completions` (or to any
+`/u/<upstream>/...` URL) with the header `x-pworker-task-kind: verdict`.
+
+## Routes: a purpose served by a pool
+
+`routes` in the priorities file (else in the configuration) maps purpose patterns (header `x-pworker-purpose`) to a pool,
+by name or inline. A request whose purpose matches is served by that pool whatever upstream or model the client named.
+
+```json
+"routes": {
+  "reviews:*": "judge",
+  "drafts:*": { "byKind": { "verdict": "judge", "write": "writer", "precheck": null, "*": "writer" } },
+  "_paused:*": "judge"
+}
+```
+
+`byKind` splits a purpose by task kind; a kind mapped to `null`, or missing with no `"*"`, is not routed (it goes to the
+upstream the client named). A key starting with `_` is ignored. The file is read again when it changes.
+
+## Per-request options
+
+- `x-pworker-fallback-to: <upstream or pool>`: the request's own last resort.
+- `x-pworker-overflow-ms: <ms>`: go to the fallback when the expected wait in the queue is longer.
+- `x-pworker-agree: 2|3`: ask a pool of any mode for that many agreeing engines.
+- `x-pworker-task-kind`: the task kind (formats, canaries, bars, routes).
+- `x-pworker-job`: the job the request belongs to ([jobs](jobs.md)).
+
+In a task phase the same options are request options: `{"fallback": "...", "overflowMs": 60000, "taskKind": "verdict", "agree": 2}`.
