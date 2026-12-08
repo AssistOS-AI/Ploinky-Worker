@@ -190,7 +190,7 @@ What happens to each engine:
    for a short while and recover quickly. For such an engine a refusal is throttling, not a reason to switch it off: the
    same request is asked again on the same engine after growing pauses with jitter (`backoffMs`, default 30 s, 1, 2, 5,
    10 min, `jitter` 25%; a refusal that names its reset time, such as "your limit will reset in 4 seconds", is believed
-   when it is shorter), the engine loses one lane per event and gets one back after every `restoreAfter` (5) answers in a
+   instead), the engine loses one lane per event and gets one back after every `restoreAfter` (5) answers in a
    row, up to its configured lanes. Only when it is still refused after `budgetMs` (15 min) is it switched off for
    `cooldownMs` (10 min) and the request moves to the next engine. A throttled engine is never "down" for fail-fast.
    Each event is kept with its time, status, text and the lanes it had (`throttle_events`, the last `keepEvents`), and
