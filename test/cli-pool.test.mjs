@@ -159,11 +159,12 @@ test('opencode and copilot through the proxy with fake clients', async () => {
 const FORMAT = { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' };
 test('pool: spreads over members, disables a member that breaks the format or hits a rate limit, retries elsewhere', async () => {
   const t = await setup({
-    a: fakeUp('good'), b: fakeUp('good'), nf: fakeUp('noformat'), rl: fakeUp('limited'),
+    a: fakeUp('good'), b: fakeUp('good'), nf: fakeUp('noformat'), rl: fakeUp('limited', { retry: { max: 3, baseMs: 10, maxWaitMs: 60000 } }),
     pool: { kind: 'pool', timers: false, members: [{ upstream: 'a', lanes: 2 }, { upstream: 'b', lanes: 2 }, { upstream: 'nf' }, { upstream: 'rl' }], answerFormats: FORMAT, health: { maxFormatFailures: 2 }, lanes: { start: 2 } },
   });
   try {
-    const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => chat(t.base, '/u/pool/v1/chat/completions', `item ${i} WRONGCASE`, { 'x-pworker-task-kind': 'goal-judge' })));
+    // a caller that waits for capacity and names the pool as its fallback: a member's 429 still goes back to the pool at once
+    const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => chat(t.base, '/u/pool/v1/chat/completions', `item ${i} WRONGCASE`, { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-wait-for-capacity': '1', 'x-pworker-fallback-to': 'pool' })));
     for (const r of answers) { assert.equal(r.status, 200); assert.match((await r.json()).choices[0].message.content, /GOAL wrong/); assert.match(r.headers.get('x-pworker-pool-member'), /^(a|b)$/); }
     const st = (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool;
     const m = Object.fromEntries(st.members.map((x) => [x.upstream, x]));
