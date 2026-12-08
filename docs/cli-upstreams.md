@@ -173,6 +173,10 @@ pool upstream, or an inline pool.
 }
 ```
 
+A route may split by task kind (header `x-pworker-task-kind`), for a purpose whose calls are of several kinds:
+`{"byKind": {"goal-judge": "judge", "goal-write": "writer", "precheck": null, "*": "writer"}}`. A kind with no entry and no
+`"*"`, or with `null`, is not routed: it goes to the upstream the client named.
+
 A request whose purpose matches is served by that pool whatever upstream or tier the client named, so the clients keep
 the same OpenAI call. When the pool cannot answer (every engine off or failing), the request goes to the pool's
 `fallback`, and finally to the upstream the client named: for a routed purpose the local Qwen becomes the fallback, not

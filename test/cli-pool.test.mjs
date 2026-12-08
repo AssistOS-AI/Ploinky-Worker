@@ -350,7 +350,7 @@ test('routes: a purpose goes to its engine chain; the named upstream is the last
   rmSync(FLAG, { force: true });
   const t = await setup({
     local: fakeUp('good'), down: fakeUp('broken'), g1: fakeUp('good'),
-  }, { extra: { lanes: { timers: false }, routes: { 'judge-*': { mode: 'spread', members: ['g1'] }, 'dead-*': { members: ['down'] } } } });
+  }, { extra: { lanes: { timers: false }, routes: { 'judge-*': { mode: 'spread', members: ['g1'] }, 'dead-*': { members: ['down'] }, 'mix-*': { byKind: { 'goal-judge': { members: ['g1'] }, precheck: null } } } } });
   try {
     const r = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'judge-goals' });
     assert.equal(r.headers.get('x-pworker-pool-member'), 'g1');
@@ -361,6 +361,12 @@ test('routes: a purpose goes to its engine chain; the named upstream is the last
     const d = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'dead-x' });
     assert.equal(d.status, 200, 'a route whose engines fail falls back to the upstream the client named');
     assert.equal(d.headers.get('x-pworker-upstream'), 'local');
+    const kj = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'mix-a', 'x-pworker-task-kind': 'goal-judge' });
+    assert.equal(kj.headers.get('x-pworker-upstream'), 'g1');
+    const kp = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'mix-a', 'x-pworker-task-kind': 'precheck' });
+    assert.equal(kp.headers.get('x-pworker-upstream'), 'local', 'a kind routed to null goes where it was sent');
+    const kn = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'mix-a' });
+    assert.equal(kn.headers.get('x-pworker-upstream'), 'local', 'no kind and no "*": not routed');
     assert.match((await d.json()).choices[0].message.content, /GOAL ok/);
   } finally { await t.close(); }
 });
