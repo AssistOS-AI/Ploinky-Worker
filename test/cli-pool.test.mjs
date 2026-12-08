@@ -586,7 +586,7 @@ test('neverModels: a forbidden model is never created nor called, whatever a pro
   } finally { await t.close(); }
 });
 
-test('rate pacing: engines of one account share an even rate; a refusal teaches the rate and keeps the lanes', async () => {
+test('rate pacing: engines of one account share an even rate; a refusal keeps the lanes and teaches no rate in the first window', async () => {
   rmSync(join(dir, 'reset-count'), { force: true });
   const t = await setup({ a: fakeUp('good'), b: fakeUp('good'), r: fakeUp('resetsoon', { retryAfterMs: 50 }),
     p: { kind: 'pool', mode: 'spread', members: ['a', 'b'] }, q: { kind: 'pool', mode: 'first', members: ['r'], onAllDown: 'fail' } },
@@ -599,7 +599,7 @@ test('rate pacing: engines of one account share an even rate; a refusal teaches 
     const r = await chat(t.base, '/u/q/v1/chat/completions', 'y');
     assert.equal(r.status, 200);
     const st = (await laneStates(t.base)).r;
-    assert.equal(st.lanes, 3, 'lanes stay fixed under rate pacing'); assert.equal(st.rate.per_minute, 5, 'learned: below the requests of the last minute, at least min');
+    assert.equal(st.lanes, 3, 'lanes stay fixed under rate pacing'); assert.equal(st.rate.per_minute, null, 'nothing learned before the server has sent for a whole window');
     assert.equal((await laneStates(t.base)).a.rate.account, 'acc'); assert.equal((await laneStates(t.base)).a.items_per_request, 1);
   } finally { await t.close(); }
 });
@@ -711,4 +711,17 @@ test('pool tiers: the first tier shares the work, a later tier serves only when 
     const q = await chat(t.base, '/u/q/v1/chat/completions', 'x');
     assert.equal(q.headers.get('x-pworker-upstream'), 'c');
   } finally { await t.close(); }
+});
+
+test('rate pacing: a refusal after a whole window teaches a rate below the sending, at most halving it', async () => {
+  const { createLanes } = await import('../lib/pool.mjs');
+  let t = 1_000_000;
+  const lanes = createLanes({ config: { members: { e: { rate: { account: 'x', perMinute: 40 }, throttle: { backoffMs: [1000] } } } }, upstreams: { e: {} }, limiters: {}, forward: async () => {}, now: () => t, timers: false });
+  const m = lanes.get('e');
+  for (let k = 0; k < 30; k++) { await lanes.attempt({ headers: {} }, m, '/x', {}, new AbortController()).catch(() => {}); t += 2000; }
+  lanes.book(m, { status: 429, json: { error: { type: 'rate_limited', message: 'limit' } }, text: '', raw: '' }, 'default');
+  assert.equal(lanes.status().members[0].rate.per_minute, 25, '30 sent in the last minute x 0.85');
+  t += 1000;
+  lanes.book(m, { status: 429, json: { error: { type: 'rate_limited', message: 'limit' } }, text: '', raw: '' }, 'default');
+  assert.ok(lanes.status().members[0].rate.per_minute >= 12, 'at most halved by one refusal');
 });

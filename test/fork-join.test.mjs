@@ -57,6 +57,22 @@ test('fork/join: a row forks one child per wire, judges them in one batch, repai
   assert.equal(r.responses.length, 6, "the children's model calls are listed on the parent");
 });
 
+test('fork/join: a parent waiting at its fork counts only through its children, not through its join path, for the fill policy', async () => {
+  // the join phase can lead back to the batched child phase (a later round), so before the fix the waiting parent held the
+  // children's group until its maxWaitMs
+  const task = circuitTask();
+  task.repairWire = { ...task.repairWire, minFill: 20, maxWaitMs: 4000 };
+  task.rebuild = { ...task.rebuild, code: 'if (this.again) { this.request = "x"; this.next("repairWire"); return; }\n' + task.rebuild.code };
+  const client = mockClient();
+  const w = new Pworker({ client, config: config() });
+  w.enqueue(task, { circuit: { name: 'c1', wires: ['a-b', 'b-bad', 'c-d', 'bad-e'] } });
+  const t0 = Date.now();
+  const [r] = await w.flush();
+  assert.equal(r.ok, true, r.error);
+  assert.ok(Date.now() - t0 < 2000, `the repair group went out when only the children could reach it (${Date.now() - t0} ms)`);
+  assert.deepEqual(client.calls.map((c) => [c.tier, c.size]), [['judge', 4], ['writer', 2]]);
+});
+
 test('fork/join: the circuit example of docs/workflows.md runs as written (an unjudged wire is listed, not fatal)', async () => {
   const doc = fs.readFileSync(new URL('../docs/workflows.md', import.meta.url), 'utf8');
   const block = doc.slice(doc.indexOf('#### Example: judge and repair each wire')).match(/`````markdown\n([\s\S]*?)`````/)[1];

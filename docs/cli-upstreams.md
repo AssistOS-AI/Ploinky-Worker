@@ -201,7 +201,8 @@ What happens to each engine:
    request rate limit ... reset in N seconds"), fewer lanes do not help; fewer requests a minute do. The requests of all
    engines with the same `rate.account` are spaced evenly at the account's rate, whatever lane they come from; the lanes
    stay fixed. The rate is learned: a refusal sets it to `below` (0.85) times the requests a minute sent before it (over the last minute, or the last 10
-   minutes when the refusal's reset is two minutes or more away: a longer window)
+   minutes when the refusal's reset is two minutes or more away: a longer window; only once the server has sent for a
+   whole window, and at most halving the rate per refusal; a configured `perMinute` is the start after every restart)
    (at least `min`, 2) and holds the account until the reset the refusal names; after `raiseAfterMs` (10 min) without a
    refusal it rises by `raise` (10%), up to `max` (120). `perMinute` gives a starting rate; without it the account runs
    unpaced until its first refusal. An engine with `rate` loses no lanes on throttle events (the lane lowering above is
