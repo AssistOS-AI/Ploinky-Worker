@@ -32,6 +32,7 @@ pworker never copies or reads a client's credentials: each client runs as it is 
 | `extraArgs` | More arguments for the client |
 | `price` | `{inputPerM, cachedPerM, outputPerM}` USD, for clients that report tokens but no cost |
 | `creditUsd` | USD per reported credit (Copilot AI credits); without it only the credits are recorded |
+| `neverModels` (top level of the configuration, not per upstream) | Regexes (case ignored) of models that may never be called: a listed model that matches is not created, a provider of only such a model is not created, and every cli upstream refuses a request for one (403 `model_forbidden`). For models too expensive to allow by mistake |
 | `dailyMax` | At most this many calls per UTC day, then 429 `quota_exhausted` (a paid client kept for rare use) |
 | `retryAfterMs` | The wait given with a rate-limit refusal that names none (default 60000) |
 | `quotaRetryAfterMs` | The wait after a used-up daily quota (429 `quota_exhausted`; default 3600000) |

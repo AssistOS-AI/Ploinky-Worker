@@ -571,6 +571,21 @@ test('spending limits: an engine past its `until` is never used; one at its dail
   } finally { await t.close(); }
 });
 
+test('neverModels: a forbidden model is never created nor called, whatever a provider lists', async () => {
+  const t = await setup({ fam: { ...fakeUp('good'), model: undefined, models: { a: 'good', b: 'claude-opus-9' } }, solo: fakeUp('gpt-9-astra') },
+    { extra: { neverModels: ['opus', 'astra', 'fable'] } });
+  try {
+    const a = await chat(t.base, '/u/fam-a/v1/chat/completions', 'x');
+    assert.equal(a.status, 200);
+    const b = await chat(t.base, '/u/fam-b/v1/chat/completions', 'x');
+    assert.notEqual(b.status, 200, 'the forbidden model has no upstream');
+    const c = await chat(t.base, '/u/fam/v1/chat/completions', 'x', {}, { model: 'claude-opus-9' });
+    assert.equal(c.status, 200); assert.doesNotMatch(JSON.stringify(await c.json()), /claude-opus-9/, 'a named forbidden model falls to the allowed one');
+    const d = await chat(t.base, '/u/solo/v1/chat/completions', 'x');
+    assert.notEqual(d.status, 200, 'a provider of only a forbidden model is not created');
+  } finally { await t.close(); }
+});
+
 test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
   const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
     { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });

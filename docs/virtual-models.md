@@ -101,7 +101,9 @@ expensive judgment is spent only where it changes an outcome. Use it for:
 - **spot-checks of the regular judge**: a small random sample of its verdicts (e.g. 2-5%) re-judged, to measure how
   often it errs over time.
 
-It is not for bulk judging: its caps would stop the work. When its engines are capped, ended or down, the request falls
+It is not for bulk judging: its caps would stop the work. Models too expensive for any use go in the top-level
+`neverModels` (e.g. `["fable", "astra", "opus"]`): they are never created as engines, so no pool, route or direct call
+can reach them, whatever a provider lists. When its engines are capped, ended or down, the request falls
 to the regular engines behind it (or fails with `onAllDown: "fail"`).
 
 ```json
