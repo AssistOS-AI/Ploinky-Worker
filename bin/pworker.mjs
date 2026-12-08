@@ -548,6 +548,11 @@ function formatControlStatus(st) {
     }
     for (const p of [...(ln.pools ?? []), ...(ln.routes ?? [])]) lines.push(`  pool ${p.name} (${p.mode}): ${p.members.join(', ')}${p.arbiter ? `; arbiter ${p.arbiter}` : ''}${p.fallback?.length ? `; fallback ${p.fallback.join(', ')}` : ''}; ${p.lanes_enabled} lanes on`);
   }
+  const vms = Object.entries(st.virtualModels24h ?? {});
+  if (vms.length) {
+    lines.push('', 'Virtual models, last 24 h (engine calls)');
+    for (const [vm, v] of vms) lines.push(`  ${vm}: ${fmtNum(v.calls)} calls${v.errors ? ` (${v.errors} failed)` : ''}, $${v.usd.toFixed(4)}${v.credits ? `, ${v.credits} credits` : ''}; ${Object.entries(v.byUpstream).map(([u, b]) => `${u} ${fmtNum(b.calls)} (${(b.meanMs / 1000).toFixed(1)} s)`).join(', ')}`);
+  }
   lines.push('', 'Cost of paid upstreams and command-line clients per purpose, last 24 h');
   if (!cost.length) lines.push('  (none)');
   for (const [purpose, c] of cost) {

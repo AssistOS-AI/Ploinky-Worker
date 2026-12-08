@@ -302,6 +302,40 @@ test('pool modes: first keeps order; consensus asks the arbiter on a split and r
   } finally { await t.close(); }
 });
 
+test('virtual models: a request naming a pool as its model is served by that pool, the URL upstream last', async () => {
+  const t = await setup({ local: fakeUp('good'), down: fakeUp('broken'), g1: fakeUp('good'), 'sg-x': { kind: 'pool', members: ['g1'] }, 'sg-dead': { kind: 'pool', members: ['down'] } }, { extra: { lanes: { timers: false } } });
+  try {
+    const r = await chat(t.base, '/u/local/v1/chat/completions', 'x', {}, { model: 'sg-x' });
+    assert.equal(r.status, 200); assert.equal(r.headers.get('x-pworker-upstream'), 'g1'); assert.equal(r.headers.get('x-pworker-pool'), 'sg-x');
+    const g = await fetch(t.base + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'sg-x', messages: [{ role: 'user', content: 'x' }] }) });
+    assert.equal(g.headers.get('x-pworker-upstream'), 'g1', 'the generic endpoint too');
+    const d = await chat(t.base, '/u/local/v1/chat/completions', 'x', {}, { model: 'sg-dead' });
+    assert.equal(d.status, 200); assert.equal(d.headers.get('x-pworker-upstream'), 'local', 'the URL upstream is the last resort');
+    const plain = await chat(t.base, '/u/local/v1/chat/completions', 'x', {}, { model: 'qwen-whatever' });
+    assert.equal(plain.headers.get('x-pworker-upstream'), 'local');
+  } finally { await t.close(); }
+});
+
+test('consensus per item, no arbiter, onSplit mark: agreed items as answered, a split item is never accepted', async () => {
+  const t = await setup({ g1: fakeUp('good'), liar: fakeUp('liar'),
+    'sg-judge': { kind: 'pool', mode: 'consensus', members: ['g1', 'liar'], unit: 'item', onSplit: 'mark', agreeKeys: { 'goal-judge': '(?m)^\\W*(\\d+)\\W+GOAL\\W+(ok|wrong)' } } }, { extra: { lanes: { timers: false } } });
+  try {
+    const r = await chat(t.base, '/u/g1/v1/chat/completions', 'MULTI', { 'x-pworker-task-kind': 'goal-judge' }, { model: 'sg-judge' });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-pworker-consensus'), 'split'); assert.equal(r.headers.get('x-pworker-split-items'), '1,2');
+    assert.equal((await r.json()).choices[0].message.content, '1 g1 ok good\n1 GOAL wrong\n2 g1 ok liar\n2 GOAL wrong');
+  } finally { await t.close(); }
+});
+
+test('dailyMax caps the calls of a client per day', async () => {
+  const t = await setup({ c: fakeUp('good', { dailyMax: 2 }) });
+  try {
+    for (let i = 0; i < 2; i++) assert.equal((await chat(t.base, '/u/c/v1/chat/completions', 'x' + i, { 'x-pworker-cache': 'off' })).status, 200);
+    const r = await chat(t.base, '/u/c/v1/chat/completions', 'y', { 'x-pworker-cache': 'off' });
+    assert.equal(r.status, 429); assert.equal((await r.json()).error.type, 'quota_exhausted');
+  } finally { await t.close(); }
+});
+
 test('pool mode overflow: the first member while it has a free lane, the next one takes the rest', async () => {
   const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
   const t = await setup({ main: slowUp(), extra1: slowUp(), w: { kind: 'pool', mode: 'overflow', members: ['main', 'extra1'] } },
