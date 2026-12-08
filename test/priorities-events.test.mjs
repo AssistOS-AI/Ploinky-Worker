@@ -142,3 +142,14 @@ test('control: the file and runtime changes set a job\'s priority (logged); job 
   assert.equal((await call(`/v1/control/priority/${live.id}`, { method: 'POST', json: { priority: 500 } })).status, 400);
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test('P5 keeps no idle lane on command-line clients (fillSlots, default for kind cli); other upstreams keep the cap', async () => {
+  const { createCore } = await import('../lib/core.mjs');
+  const dir = tmp('fill'), file = path.join(dir, 'priorities.md');
+  fs.writeFileSync(file, FILE());
+  const priorities = createPriorities({ file });
+  const core = createCore({ config: { defaultUpstream: 'web', upstreams: { web: { baseUrl: 'http://127.0.0.1:9', limits: { maxConcurrent: 16 } },
+    cl: { kind: 'cli', adapter: 'command', command: 'true', limits: { maxConcurrent: 4 } } }, policy: { allowedPurposes: ['*'] } }, env: {}, dataDir: dir, priorities });
+  assert.equal(core.limiters.cl.policy.cap(60, 4, 0), 4, 'a cli upstream: all its lanes');
+  assert.equal(core.limiters.web.policy.cap(60, 16, 1), priorities.slotCap(60, 16, 1), 'an LLM server keeps the P5 cap');
+});
