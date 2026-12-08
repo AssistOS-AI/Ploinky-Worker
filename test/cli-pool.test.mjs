@@ -617,6 +617,15 @@ test('throttle: while an engine with throttle waits for its reset, other request
   } finally { await t.close(); }
 });
 
+test('answer formats: a batched request is not held to the single-item answer format', async () => {
+  const t = await setup({ a: fakeUp('good'), b: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['a', 'b'], taskKind: 'goal-judge' } },
+    { extra: { lanes: { timers: false, answerFormats: { 'goal-judge': '(?m)^NEVER$' } } } });
+  try {
+    for (const k of [1, 2, 3, 4]) { const r = await chat(t.base, '/u/p/v1/chat/completions', 'x' + k, { 'x-pworker-batch-size': '3' }); assert.equal(r.status, 200); }
+    assert.equal((await laneStates(t.base)).a.enabled, true, 'not switched off for the batch envelope');
+  } finally { await t.close(); }
+});
+
 test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
   const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
     { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });
