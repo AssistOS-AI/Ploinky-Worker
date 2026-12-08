@@ -25,7 +25,9 @@ const command = args[0];
 const home = pworkerHome();
 const configFile = path.join(home, 'config.json');
 const queueFile = path.join(home, 'queue.json');
-const option = (name, fallback = null) => { const i = args.indexOf(`--${name}`); return i < 0 ? fallback : args[i + 1]; };
+// options are read before a lone `--` only (after it comes a command line: `pworker job run ... -- node x.mjs --n 5`)
+const optArgs = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
+const option = (name, fallback = null) => { const i = optArgs.indexOf(`--${name}`); return i < 0 ? fallback : optArgs[i + 1]; };
 const json = (v) => console.log(JSON.stringify(v, null, 2));
 const client = () => createPworkerClient({ purpose: option('purpose', 'pworker:cli'), client: 'pworker' });
 const sleep = (n) => new Promise((resolve) => setTimeout(resolve, n));
@@ -57,7 +59,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', 'priority', '_execute-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', 'priority', '_execute-batch', '_run-job']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -570,7 +572,9 @@ async function controlStatus() {
 const JOB_USAGE = 'Usage: pworker job submit TASK.md|TASK.json --purpose P [--priority 1-100|background|low|normal|high|interactive] [--rows ROWS.jsonl | --input JSON] [--cwd DIR] [--parallel N] [--name NAME] [--upstream NAME[,NAME]] [--paused]\n' +
   '       pworker job register --purpose P [--priority C] [--name NAME] [--upstream NAME[,NAME]] [--total N]\n' +
   '       pworker job list [--all] | show ID | results ID [--limit N] | pause ID | resume ID | cancel ID\n' +
-  '       pworker job progress ID [--done N] [--failed N] [--total N] [--note TEXT] | finish ID [--failed TEXT]';
+  '       pworker job progress ID [--done N] [--failed N] [--total N] [--note TEXT] | finish ID [--failed TEXT]\n' +
+  '       pworker job run --purpose P [--name NAME] [--priority C] [--cwd DIR] [--out PATH[,PATH]] -- COMMAND [ARGS...]\n' +
+  '       pworker job wait ID [ID...] | --all [--timeout SECONDS]';
 async function jobCommand() {
   const sub = args[1], id = args[2];
   const c = client().control;
@@ -592,6 +596,8 @@ async function jobCommand() {
       ...(cwd ? { cwd: fs.realpathSync(path.resolve(cwd)) } : {}), parallel: intOpt('parallel') ?? 4 });
     json({ id: j.id, state: j.state, priority: j.priority, rows: j.progress.total }); return;
   }
+  if (sub === 'run') return jobRun(c);
+  if (sub === 'wait') return jobWait(c);
   if (sub === 'list') { const r = await c.jobs(args.includes('--all')); json(r.data.map((j) => ({ id: j.id, state: j.state, priority: j.priority, name: j.name, kind: j.kind, progress: j.progress, rates: j.rates, held: j.held }))); return; }
   if (!id) throw new Error(JOB_USAGE);
   if (sub === 'show') { json(await c.job(id)); return; }
@@ -600,6 +606,86 @@ async function jobCommand() {
   if (sub === 'progress') { const j = await c.action(id, 'progress', { done: intOpt('done') ?? null, failed: intOpt('failed') ?? null, total: intOpt('total') ?? null, note: option('note') }); json({ id: j.id, progress: j.progress }); return; }
   if (sub === 'finish') { const j = await c.action(id, 'finish', option('failed') ? { state: 'failed', error: option('failed') } : { state: 'completed' }); json({ id: j.id, state: j.state }); return; }
   throw new Error(JOB_USAGE);
+}
+// `pworker job run ... -- COMMAND`: a command job. The command (no shell) runs detached from this terminal, under a small runner
+// process of its own, with SOP_LLM_JOB and PWORKER_JOB set to the job id, so its model requests count on the job and wait while
+// it is paused. Its output goes to <home>/control/data/<id>/command.log. The runner finishes the job with the exit code (0:
+// completed, else failed) and stops the command when the job is cancelled. Then `pworker job wait ID` returns.
+async function jobRun(c) {
+  const cut = args.indexOf('--');
+  const argv = cut < 0 ? [] : args.slice(cut + 1);
+  if (!argv.length) throw new Error('a command after -- is required\n' + JOB_USAGE);
+  const purpose = option('purpose');
+  if (!purpose) throw new Error('--purpose is required\n' + JOB_USAGE);
+  const cwd = fs.realpathSync(path.resolve(option('cwd', process.cwd())));
+  const outputs = option('out') ? option('out').split(',').filter(Boolean).map((o) => path.resolve(cwd, o)) : [];
+  const j0 = await c.submit({ kind: 'external', purpose, priority: option('priority', 'normal'), name: option('name', purpose), outputs, command: { argv, cwd } });
+  const dir = path.join(home, 'control', 'data', j0.id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const log = path.join(dir, 'command.log');
+  fs.writeFileSync(path.join(dir, 'command.json'), JSON.stringify({ argv, cwd, log }), { mode: 0o600 });
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '_run-job', j0.id], { cwd, detached: true, stdio: 'ignore', env: { ...process.env, PWORKER_HOME: home } });
+  child.unref();
+  json({ id: j0.id, state: j0.state, purpose, log, outputs, wait: `pworker job wait ${j0.id}` });
+}
+async function runJobProcess() {
+  const id = args[1];
+  const dir = path.join(home, 'control', 'data', id);
+  const spec = JSON.parse(fs.readFileSync(path.join(dir, 'command.json'), 'utf8'));
+  const c = client().control;
+  const out = fs.openSync(spec.log, 'a');
+  const child = spawn(spec.argv[0], spec.argv.slice(1), { cwd: spec.cwd, stdio: ['ignore', out, out], detached: true,
+    env: { ...process.env, SOP_LLM_JOB: id, PWORKER_JOB: id } });
+  fs.writeFileSync(path.join(dir, 'command.pid'), String(child.pid));
+  let cancelled = false;
+  const watch = setInterval(async () => {
+    try { const j = await c.job(id); if (j.state === 'cancelled' && !cancelled) { cancelled = true; try { process.kill(-child.pid, 'SIGTERM'); } catch {} setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 10_000).unref(); } } catch { /* proxy restarting */ }
+  }, 30_000);
+  const code = await new Promise((res) => { child.on('exit', (c2, sig) => res(c2 ?? (sig ? 128 : 1))); child.on('error', (e) => { fs.appendFileSync(spec.log, `pworker: cannot start the command: ${e.message}\n`); res(127); }); });
+  clearInterval(watch);
+  fs.writeFileSync(path.join(dir, 'command.exit'), String(code));
+  if (cancelled) return;
+  for (let i = 0; i < 120; i++) { // the proxy may be restarting: try for up to an hour
+    try { await c.action(id, 'finish', code === 0 ? { state: 'completed' } : { state: 'failed', error: `the command exited with code ${code} (log ${spec.log})` }); return; }
+    catch { await sleep(30_000); }
+  }
+}
+// `pworker job wait ID... | --all`: blocks until the jobs ended (one long poll per minute, no output meanwhile), then prints a
+// short summary per job: state, progress, requests, engines used, cost, outputs and log. Exit 0 all completed, 1 one failed or
+// was cancelled, 4 timeout, 6 unknown id.
+async function jobWait(c) {
+  const deadline = option('timeout') ? Date.now() + Number(option('timeout')) * 1000 : Infinity;
+  let ids = optArgs.slice(2).filter((a, i, a2) => /^job-/.test(a) && a2[i - 1] !== '--timeout');
+  if (args.includes('--all')) ids = (await c.jobs(false)).data.filter((j) => ['running', 'paused'].includes(j.state)).map((j) => j.id);
+  if (!ids.length) { console.log(args.includes('--all') ? 'no job is running' : 'Usage: pworker job wait ID [ID...] | --all [--timeout SECONDS]'); process.exitCode = args.includes('--all') ? 0 : 6; return; }
+  const http = client();
+  const pending = new Set(ids);
+  while (pending.size) {
+    for (const id of [...pending]) {
+      const seconds = Math.max(1, Math.min(55, Math.floor((deadline - Date.now()) / 1000) || 55));
+      let o;
+      try { const r = await http.request(`/v1/control/wait/${encodeURIComponent(id)}?seconds=${pending.size > 1 ? Math.min(5, seconds) : seconds}`, { method: 'GET', timeoutMs: (seconds + 30) * 1000 }); o = await r.json(); if (r.status === 404) { console.error(`${id}: unknown`); process.exitCode = 6; pending.delete(id); continue; } }
+      catch { await sleep(10_000); continue; } // a proxy restart: try again
+      if (o.ended) pending.delete(id);
+    }
+    if (pending.size && Date.now() >= deadline) break;
+  }
+  let code = 0;
+  for (const id of ids) {
+    let j; try { j = await c.job(id); } catch { continue; }
+    const s = j.stats ?? {}, p = j.progress ?? {};
+    const mins = ((Date.parse(j.endedAt ?? new Date().toISOString()) - Date.parse(j.createdAt)) / 60000).toFixed(1);
+    const engines = Object.entries(s.byUpstream ?? {}).map(([u, b]) => `${u} ${b.ok}/${b.requests}${b.errors ? ` (${b.errors} failed)` : ''}${b.credits ? `, ${b.credits} credits` : ''}`).join('; ') || 'none';
+    const dir = path.join(home, 'control', 'data', id);
+    console.log(`${id} ${j.name}: ${j.state}${pending.has(id) ? ' (timeout: still running)' : ''} after ${mins} min` +
+      `\n  rows: ${p.done ?? 0} done, ${p.failed ?? 0} failed${p.total != null ? ` of ${p.total}` : ''}; requests: ${s.ok ?? 0} answered, ${s.errors ?? 0} failed, ${s.cacheHits ?? 0} from the cache; cost $${(s.usd ?? 0).toFixed(4)}` +
+      `\n  engines: ${engines}` +
+      (j.error ? `\n  error: ${j.error}` : '') +
+      (j.outputs?.length ? `\n  outputs: ${j.outputs.join(', ')}` : '') +
+      (j.command ? `\n  log: ${path.join(dir, 'command.log')}` : j.workflow ? `\n  results: ${path.join(dir, 'results.jsonl')}` : ''));
+    if (pending.has(id)) code = Math.max(code, 4); else if (j.state !== 'completed') code = Math.max(code, 1);
+  }
+  process.exitCode = code;
 }
 async function gpuWindowCommand() {
   await startProxy();
@@ -713,6 +799,7 @@ async function main() {
   if (command === '_execute-batch') return executeDetachedBatch(args[1]);
   if (command === 'status' && !args[1]) return controlStatus();
   if (command === 'job') return jobCommand();
+  if (command === '_run-job') return runJobProcess();
   if (command === 'gpu-window') return gpuWindowCommand();
   if (command === 'gpu-job') return gpuJobCommand();
   if (command === 'wait') return waitCommand();

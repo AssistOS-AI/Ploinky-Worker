@@ -451,3 +451,36 @@ test('canary expectations and agreement keys', () => {
   assert.equal(agreementKey('1 g1 ok\n1 GOAL Wrong merged', '(?m)^\\d+ GOAL (ok|wrong)'), 'wrong');
   assert.equal(agreementKey('  A  b ', null), 'a b');
 });
+
+test('agy adapter: one print-mode turn, plan mode, sandboxed, no auto-approval; json answer and tokens', () => {
+  const b = ADAPTERS.agy.build({ up: { timeoutMs: 120_000 }, model: 'gemini-4-hydrogen-medium', prompt: 'hi' });
+  assert.equal(b.args[0], '-p'); assert.equal(b.args[1], 'hi');
+  assert.ok(b.args.includes('--sandbox')); assert.equal(b.args[b.args.indexOf('--mode') + 1], 'plan');
+  assert.ok(!b.args.some((a) => /dangerously|skip-permissions/.test(a)));
+  assert.equal(b.args[b.args.indexOf('--print-timeout') + 1], '120s');
+  const out = JSON.stringify({ conversation_id: 'c1', status: 'SUCCESS', response: 'Blue\n', num_turns: 1, usage: { input_tokens: 100, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 40 } });
+  const r = ADAPTERS.agy.parse({ stdout: out + '\n', stderr: '', code: 0, up: {} });
+  assert.equal(r.text, 'Blue'); assert.deepEqual(r.usage, { in: 100, cached: 40, out: 5 }); assert.equal(r.toolCalls, 0);
+  assert.deepEqual(r.cleanup, ['agy', ['conversations', 'clean', '--yes', 'c1']]);
+  const e = ADAPTERS.agy.parse({ stdout: '', stderr: 'Error: quota exceeded for this model', code: 1, up: {} });
+  assert.equal(e.error.kind, 'rate_limit');
+});
+
+test('pool spill: a first-mode member with no free lane yields to the next; waiting rounds retry and wait while all are down', async () => {
+  const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
+  const t = await setup({ main: slowUp(), second: slowUp(), br: fakeUp('broken'), q: fakeUp('quota'),
+    f: { kind: 'pool', mode: 'first', members: ['main', 'second'] },
+    again: { kind: 'pool', mode: 'first', members: ['br'], rounds: 3, retryPauseMs: 50 },
+    waits: { kind: 'pool', mode: 'first', members: ['q'], waitWhenDownMs: 1200, retryPauseMs: 100 } },
+    { extra: { lanes: { timers: false, start: 1, members: { main: { lanes: 1 }, second: { lanes: 1 } } } } });
+  try {
+    const rs = await Promise.all(Array.from({ length: 2 }, () => chat(t.base, '/u/f/v1/chat/completions', 'x')));
+    assert.deepEqual(rs.map((r) => r.headers.get('x-pworker-upstream')).sort(), ['main', 'second']);
+    const a = await chat(t.base, '/u/again/v1/chat/completions', 'x');
+    assert.equal(a.status, 503);
+    assert.equal(records(t.dataDir).filter((x) => x.upstream === 'br').length, 3);
+    const t0 = Date.now();
+    const w = await chat(t.base, '/u/waits/v1/chat/completions', 'x');
+    assert.equal(w.status, 503); assert.ok(Date.now() - t0 >= 1100, 'waited for a member to come back');
+  } finally { await t.close(); }
+});
