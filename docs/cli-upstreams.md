@@ -19,7 +19,7 @@ pworker never copies or reads a client's credentials: each client runs as it is 
 | Field | Meaning |
 | --- | --- |
 | `kind` | `"cli"` |
-| `adapter` | `copilot`, `copilot-completion`, `opencode`, `devin`, `vibe`, `agy`, or `command` (any program) |
+| `adapter` | `copilot`, `copilot-completion`, `opencode`, `devin`, `vibe`, `agy`, `acp` (warm Agent Client Protocol processes), or `command` (any program) |
 | `command` | The program; default `copilot`, `opencode2`, `devin`, `vibe`, `agy` |
 | `model` | The model the client runs. A request that names another model gets this one |
 | `models` | `{alias: model}`: one upstream per model, named `<provider>-<alias>`, each with its own queue, lanes and cost lines |
@@ -64,6 +64,7 @@ not passed to the clients; they do not offer them.
 | `devin` | `devin --model <m> --permission-mode normal --export <f> -p --prompt-file <f>` | normal mode approves only read-only tools; the prompt asks for none; tool calls counted | tokens from the export, priced with `price`; the session is removed |
 | `vibe` (Mistral Vibe CLI) | `vibe -p --prompt-file <f> --model <m> --max-turns 1 --max-price <cap> --enabled-tools none ...` | no tools, one turn | tokens and cost from `export.json` |
 | `agy` (Google's agent CLI) | `agy -p <prompt> --model <m> --mode plan --sandbox --output-format json --print-timeout <s>` | plan mode, sandboxed, no permission auto-approval: a tool request is refused; extra turns counted | tokens from the JSON result; the conversation is removed |
+| `acp` (any agent CLI with an Agent Client Protocol server: presets `devin`, `copilot`) | warm processes: `devin acp --model M --process-model in-process` or `copilot --acp --model M --available-tools= --disable-builtin-mcps --no-custom-instructions` | no file system or terminal offered; every permission request refused; Devin sessions in "ask" mode with permission mode normal | tokens from the prompt result; the session is deleted after the answer |
 | `command` | `command` with `args` | up to the program | none |
 
 A single argument is limited to 120,000 characters (Linux allows 128 KiB); a longer prompt is refused with 413 by the
@@ -85,6 +86,35 @@ Example:
 ```
 
 `curl http://127.0.0.1:18080/u/devin-fast/v1/chat/completions -d '{"model":"x","messages":[...]}'` runs the client once.
+
+### Warm agents: the `acp` adapter
+
+Starting an agent CLI per call costs its start, login check and setup each time. With `adapter: "acp"` pworker keeps the
+agent running as an Agent Client Protocol server (JSON-RPC over stdio) and sends each request to a free process:
+
+- **One request per process at a time, a new session per request.** The session is created for the request
+  (`session/new`), so answers never share context, and deleted (or closed) after the answer.
+- **Processes:** at most `limits.maxConcurrent`; `warm: n` starts n at once (otherwise on demand); a process is replaced
+  after a crash, after a request that passed `timeoutMs` (it is killed), and after `maxRequests` (200) requests. They end
+  with the proxy.
+- **Safety:** the client offers no file system and no terminal and refuses every permission request; stdin is pworker's,
+  so nothing reaches a terminal; the agent's own login and configuration are used as they are, never read or changed. The
+  session must report the model asked for (when the agent reports it), else the request fails.
+- **Presets:** `devin` (`DEVIN_PERMISSION_MODE=normal`, sessions switched to the `ask` mode) and `copilot` (no tools, no
+  built-in MCP servers, no custom instructions; its "Info: Disabled tools" message is dropped from the answer). Any other
+  agent: `command`, `args` (with `{model}`), `env`, `sessionMode`, `ignoreChunk` (a regex of message chunks to drop).
+- **Usage:** tokens as the agent reports them in the prompt result; Copilot's premium requests are not reported over ACP
+  (use the `copilot` adapter's usage file to measure them).
+
+```json
+{
+  "providers": {
+    "devin-warm": { "kind": "cli", "adapter": "acp", "preset": "devin", "workdir": "/path/to/a/trusted/folder", "warm": 4, "limits": { "maxConcurrent": 4 },
+      "timeoutMs": 420000, "retry": { "max": 0, "max5xx": 0 }, "models": { "strong": "a-strong-model", "fast": "a-fast-model" } },
+    "copilot-warm": { "kind": "cli", "adapter": "acp", "preset": "copilot", "model": "some-model", "warm": 2, "limits": { "maxConcurrent": 2 } }
+  }
+}
+```
 
 ### Adding an adapter
 

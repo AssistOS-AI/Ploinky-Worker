@@ -13,6 +13,7 @@ Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`
 | --- | --- |
 | `kind` | `"pool"` |
 | `members` | Upstream names in order, or `[{upstream, model?, quality?}]` |
+| `tiers` | Instead of `members`: `[{mode, members}, ...]`. The first tier shares the work by its own mode (e.g. `spread`: the next request goes to the member with the most free lanes, so all work in parallel); a later tier serves only when every member of the tiers before it failed or is off |
 | `mode` | `spread` (default), `first`, `overflow`, `confirm` or `consensus` |
 | `spill` | `first`, `confirm`: a member whose lanes are all busy yields to the next with a free lane (default `true`); `false` keeps the order strictly |
 | `spillMembers` | Only the first n members take work because others are busy; later members (late, capped fallbacks) serve only when the first n failed or are off |
@@ -79,6 +80,14 @@ serve only on failure; if everything is down, the request and its job fail at on
 
 A client then sends `{"model": "judge", "messages": [...]}` to `http://127.0.0.1:18080/v1/chat/completions` (or to any
 `/u/<upstream>/...` URL) with the header `x-pworker-task-kind: verdict`.
+
+Tiers: two engines share the judging, ordered fallbacks behind them:
+
+```json
+"judge": { "kind": "pool", "maxTries": 6, "onAllDown": "fail",
+  "tiers": [ { "mode": "spread", "members": ["devin-strong", "other-strong"] },
+             { "mode": "first", "members": ["devin-fast", "copilot", "paid-api", "gemini"] } ] }
+```
 
 ## Routes: a purpose served by a pool
 
