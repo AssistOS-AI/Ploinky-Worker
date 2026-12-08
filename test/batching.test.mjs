@@ -18,7 +18,7 @@ test('tasks reaching a batched phase after different numbers of code phases shar
   assert.equal(calls.length, 1);
   assert.deepEqual(results.map((r) => r.value), ['T0', 'T1!', 'T2', 'T3!', 'T4', 'T5!']);
   assert.equal(calls[0].batchSize, 6);
-  assert.deepEqual(w.batchStats, { requests: 1, items: 6, saved: 5, splits: 0 });
+  assert.deepEqual(w.batchStats, { requests: 1, items: 6, saved: 5, splits: 0, splitReasons: {} });
   const p = calls[0].prompt;
   assert.ok(p.indexOf('Return only a JSON object') < p.indexOf('INPUT DATA'), 'the output format is stated before the data marker');
   assert.match(p, /independent/);
@@ -53,6 +53,9 @@ test('maxItems bounds a batch; an invalid envelope is split in halves; a missing
   assert.equal(results.filter((r) => r.value.startsWith('X ')).length, 1);
   assert.deepEqual(sizes.slice(0, 2).sort(), [2, 4]);
   assert.ok(w.batchStats.splits >= 2);
+  // why: the unusable reply (split in halves), the item left out of an answer
+  assert.ok(w.batchStats.splitReasons['the reply holds no JSON object'] >= 1, JSON.stringify(w.batchStats.splitReasons));
+  assert.equal(w.batchStats.splitReasons['items missing'], 1);
 });
 
 test('a batch request that fails outright fails its members without splitting', async () => {
