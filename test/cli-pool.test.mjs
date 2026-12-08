@@ -551,3 +551,59 @@ test('throttle: past its budget the engine is switched off and the request moves
     assert.equal(q.enabled, false); assert.match(q.reason, /throttled for/);
   } finally { await t.close(); }
 });
+
+// A fake Agent Client Protocol agent: JSON-RPC lines; asks for a permission on every prompt (refused by pworker), answers
+// "ok <model> <session>", deletes sessions, reports the model it runs.
+const FAKE_ACP = join(dir, 'fake-acp.mjs');
+writeFileSync(FAKE_ACP, `
+const model = process.argv[process.argv.indexOf('--model') + 1];
+let buf = '', n = 0, sid = 0; const waits = new Map();
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdin.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); const m = JSON.parse(l); handle(m); } });
+function handle(m) {
+  if (m.id != null && !m.method) { waits.get(m.id)?.(m); return; }
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { delete: {} } } } });
+  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's' + (++sid), models: { currentModelId: model === 'wrongmodel' ? 'other' : model }, modes: { availableModes: [{ id: 'ask' }, { id: 'code' }] } } });
+  else if (m.method === 'session/set_mode') send({ jsonrpc: '2.0', id: m.id, result: {} });
+  else if (m.method === 'session/delete') send({ jsonrpc: '2.0', id: m.id, result: {} });
+  else if (m.method === 'session/prompt') {
+    const sessionId = m.params.sessionId, pid = 1000 + (++n);
+    waits.set(pid, (r) => {
+      const denied = r.result?.outcome?.outcome === 'cancelled';
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Info: tools off' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok ' + model + ' ' + sessionId + (denied ? ' denied' : ' ALLOWED') } } } });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } } });
+    });
+    send({ jsonrpc: '2.0', id: pid, method: 'session/request_permission', params: { sessionId, options: [{ optionId: 'allow', kind: 'allow_once' }] } });
+  }
+}
+`);
+
+test('acp adapter: warm processes, a new session per request, permission requests refused, the model checked', async () => {
+  const acpUp = (model) => ({ kind: 'cli', adapter: 'acp', command: process.execPath, args: [FAKE_ACP, '--model', '{model}'], sessionMode: 'ask', ignoreChunk: '^Info: ', model, workdir: dir, limits: { maxConcurrent: 2 }, retry: { max: 0, max5xx: 0 } });
+  const t = await setup({ a: acpUp('m1'), w: acpUp('wrongmodel') });
+  try {
+    const one = await (await chat(t.base, '/u/a/v1/chat/completions', 'x')).json();
+    const two = await (await chat(t.base, '/u/a/v1/chat/completions', 'y')).json();
+    assert.equal(one.choices[0].message.content, 'ok m1 s1 denied');
+    assert.equal(two.choices[0].message.content, 'ok m1 s2 denied', 'a new session, the same warm process');
+    assert.equal(two.x_cli.warm_process_requests, 2); assert.equal(two.x_cli.permissions_denied, 1);
+    const bad = await chat(t.base, '/u/w/v1/chat/completions', 'x');
+    assert.equal(bad.status, 502); assert.match((await bad.json()).error.message, /runs model other, not wrongmodel/);
+  } finally { await t.close(); }
+});
+
+test('pool tiers: the first tier shares the work, a later tier serves only when the first fails', async () => {
+  const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
+  const t = await setup({ a: slowUp(), b: slowUp(), c: slowUp(), br: fakeUp('broken'),
+    p: { kind: 'pool', tiers: [{ mode: 'spread', members: ['a', 'b'] }, { mode: 'first', members: ['c'] }] },
+    q: { kind: 'pool', tiers: [{ mode: 'spread', members: ['br'] }, { mode: 'first', members: ['c'] }] } },
+    { extra: { lanes: { timers: false, start: 1, members: { a: { lanes: 1 }, b: { lanes: 1 }, c: { lanes: 1 } } } } });
+  try {
+    const rs = await Promise.all(Array.from({ length: 4 }, () => chat(t.base, '/u/p/v1/chat/completions', 'x')));
+    const by = rs.map((r) => r.headers.get('x-pworker-upstream'));
+    assert.ok(by.includes('a') && by.includes('b') && !by.includes('c'), by.join(','));
+    const q = await chat(t.base, '/u/q/v1/chat/completions', 'x');
+    assert.equal(q.headers.get('x-pworker-upstream'), 'c');
+  } finally { await t.close(); }
+});
