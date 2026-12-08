@@ -65,6 +65,28 @@ test('a Retry-After beyond the wait budget is never cut short: the 429 is return
   assert.ok(rec.rate_factor < 1);
 });
 
+test('an engine paced by an account rate keeps its lanes: neither a 429 nor a factor restored from the logs lowers its concurrency', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pworker-paced-'));
+  const refuse = async (url) => (url.endsWith('/v1/models') ? Response.json({ data: [] }) : Response.json({ error: 'rate limited' }, { status: 429, headers: { 'retry-after': '2' } }));
+  const start = (paced) => {
+    const core = createCore({ config: { defaultUpstream: 'p', upstreams: { p: { baseUrl: 'http://p.test', noKey: true, limits: { maxConcurrent: 8 }, retry: { max: 0, baseMs: 10, maxWaitMs: 100 } } },
+      ...(paced ? { lanes: { timers: false, members: { p: { lanes: 8, rate: { account: 'acc', perMinute: 20 } } } } } : {}) }, env: {}, dataDir, fetchImpl: refuse });
+    const ask = () => inprocFetch(core.handle)('http://pworker.local/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pworker-purpose': 'test:paced' }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'q' }] }) });
+    return { core, ask, limiter: core.limiters.p };
+  };
+  // Without pacing a 429 lowers the factor, and it is logged (the state a restart restores).
+  const plain = start(false);
+  assert.equal((await plain.ask()).status, 429);
+  assert.ok(plain.limiter.effective().maxConcurrent < 8);
+  assert.ok(start(false).limiter.effective().maxConcurrent < 8, 'without pacing a restart restores the logged factor');
+  // After a restart with pacing, the logged factor is not restored, and a new 429 does not lower the lanes either.
+  const paced = start(true);
+  assert.equal(paced.limiter.effective().maxConcurrent, 8, 'a restored factor does not lower the lanes of a paced engine');
+  paced.limiter.pausedUntil = 0;
+  assert.equal((await paced.ask()).status, 429);
+  assert.equal(paced.limiter.effective().maxConcurrent, 8, 'a 429 does not lower the lanes of a paced engine');
+});
+
 test('every attempt of a request passes the limiter and is counted when sent (429 and 5xx retries included)', async () => {
   let n = 0;
   const t = proxy(async () => { n += 1; if (n === 1) return Response.json({}, { status: 429, headers: { 'retry-after': '0.05' } }); if (n === 2) return Response.json({}, { status: 503 }); return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }); },

@@ -206,7 +206,8 @@ What happens to each engine:
    (at least `min`, 2) and holds the account until the reset the refusal names; after `raiseAfterMs` (10 min) without a
    refusal it rises by `raise` (10%), up to `max` (120). `perMinute` gives a starting rate; without it the account runs
    unpaced until its first refusal. An engine with `rate` loses no lanes on throttle events (the lane lowering above is
-   only for engines without pacing). The learned rates are kept in the lane state and shown in `pworker status`
+   only for engines without pacing), and its provider queue has no adaptive 429 factor (`limits.adaptive` is off for it,
+   so neither a 429 nor a factor restored from the logs after a restart lowers its concurrency). The learned rates are kept in the lane state and shown in `pworker status`
    ("paced 40/min (account devin-free, 37 in the last minute)"), with each engine's items per request (from the
    `x-pworker-batch-size` header that batched requests carry): the rate counts requests, so each should carry a list.
 
