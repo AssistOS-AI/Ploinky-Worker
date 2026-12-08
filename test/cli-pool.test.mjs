@@ -484,3 +484,17 @@ test('pool spill: a first-mode member with no free lane yields to the next; wait
     assert.equal(w.status, 503); assert.ok(Date.now() - t0 >= 1100, 'waited for a member to come back');
   } finally { await t.close(); }
 });
+
+test('spillMembers: busy work spills only among the first members; a late fallback serves only when they fail', async () => {
+  const slowUp = (extra = {}) => ({ kind: 'cli', adapter: 'command', command: process.execPath, args: [FAKE, '{promptFile}', 'slow'], model: 'slow', workdir: dir, retry: { max: 0, max5xx: 0 }, ...extra });
+  const t = await setup({ a: slowUp(), b: slowUp(), late: slowUp(), br: fakeUp('broken'),
+    p: { kind: 'pool', mode: 'overflow', members: ['a', 'b', 'late'], spillMembers: 2 },
+    q: { kind: 'pool', mode: 'first', members: ['br', 'late'], spillMembers: 1 } },
+    { extra: { lanes: { timers: false, start: 1, members: { a: { lanes: 1 }, b: { lanes: 1 }, late: { lanes: 1 } } } } });
+  try {
+    const rs = await Promise.all(Array.from({ length: 4 }, () => chat(t.base, '/u/p/v1/chat/completions', 'x')));
+    assert.ok(!rs.some((r) => r.headers.get('x-pworker-upstream') === 'late'));
+    const q = await chat(t.base, '/u/q/v1/chat/completions', 'x');
+    assert.equal(q.headers.get('x-pworker-upstream'), 'late');
+  } finally { await t.close(); }
+});
