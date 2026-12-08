@@ -30,8 +30,8 @@ function rig({ config = {}, holders = [], home = tmp('sched'), maxConcurrent = 1
   const m = { memAvailableGiB: 80, diskFreeGiB: 500, gpuUtil: 10, serverHealthy: true, slots: { total: 16, busy: 2 }, metrics: { requestsDeferred: 0, predictedTokensPerSecond: 12 } };
   const launcher = path.join(home, 'gpu-run.sh');
   fs.writeFileSync(launcher, '#!/usr/bin/env bash\necho "launcher $*" >&2\nexec "$@"\n', { mode: 0o755 });
-  // the calibration of concurrency (concurrency.calibrate) is off unless a test asks for it
-  const s = createGpuScheduler({ config: { tickMs: 1e9, ...config, concurrency: { calibrate: { enabled: false }, ...config.concurrency } }, home, control, limiter: () => limiter, gpuWindow: win, launcher: [launcher], now: () => clock.t,
+  // the calibration of concurrency (concurrency.calibrate) and concurrency.fillSlots are off unless a test asks for them
+  const s = createGpuScheduler({ config: { tickMs: 1e9, ...config, concurrency: { calibrate: { enabled: false }, fillSlots: false, ...config.concurrency } }, home, control, limiter: () => limiter, gpuWindow: win, launcher: [launcher], now: () => clock.t,
     sense: async () => ({ t: clock.t, ...structuredClone(m) }), lockHoldersImpl: () => holders, kill: (pid, sig) => process.kill(pid, sig) });
   return { home, control, limiter, commands, clock, win, m, s, holders,
     rules: () => s.decisions().map((d) => d.rule),
@@ -183,6 +183,29 @@ test('concurrency: learns the best level of a rising-then-falling curve, from ab
       await sim.end();
     } finally { r.close(); }
   }
+});
+
+test('concurrency.fill: with fillSlots the level never drops for throughput and rises to every server slot while requests wait', async () => {
+  const r = rig({ maxConcurrent: 7, config: { concurrency: { fillSlots: true, probeEveryMinutes: 1e6 } } });
+  const sim = simulate(r, peakAt10, { extra: 40 });
+  try {
+    await sim.ticks(400);
+    assert.equal(r.limiter.maxConcurrent, 16, capRules(r).map((d) => `${d.rule} ${d.action}`).join(', '));
+    const acts = capRules(r);
+    assert.ok(acts.some((d) => d.rule === 'concurrency.fill' && d.action === 'raise 7 -> 16'), acts.map((d) => d.action).join(', '));
+    assert.ok(!acts.some((d) => /^(lower|trial \d+ -> (\d+))/.test(d.action) && Number(d.action.match(/-> (\d+)/)?.[1]) < 16 && d.rule === 'concurrency'), 'no move down for throughput');
+    await sim.end();
+  } finally { r.close(); }
+  // memory still lowers it, and no fill while memory is low
+  const r2 = rig({ maxConcurrent: 16, config: { concurrency: { fillSlots: true } } });
+  const sim2 = simulate(r2, peakAt10);
+  try {
+    r2.m.memAvailableGiB = 15;
+    await sim2.ticks(20);
+    assert.ok(r2.limiter.maxConcurrent < 16);
+    assert.ok(!capRules(r2).some((d) => d.rule === 'concurrency.fill'));
+    await sim2.end();
+  } finally { r2.close(); }
 });
 
 test('concurrency: a periodic probe one level up goes back when the level above is not better', async () => {
