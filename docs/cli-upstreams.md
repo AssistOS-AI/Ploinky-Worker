@@ -94,7 +94,7 @@ agent running as an Agent Client Protocol server (JSON-RPC over stdio) and sends
 
 - **One request per process at a time, a new session per request.** The session is created for the request
   (`session/new`), so answers never share context, and deleted (or closed) after the answer.
-- **Processes:** at most `limits.maxConcurrent`; `warm: n` starts n at once (otherwise on demand); a process is replaced
+- **Processes:** at most `limits.maxConcurrent`; `warm: n` starts n at once (otherwise on demand; with `models`, n for each model, none for the family entry); a process is replaced
   after a crash, after a request that passed `timeoutMs` (it is killed), and after `maxRequests` (200) requests. They end
   with the proxy.
 - **Safety:** the client offers no file system and no terminal and refuses every permission request; stdin is pworker's,
