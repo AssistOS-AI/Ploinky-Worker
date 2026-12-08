@@ -10,6 +10,7 @@ Code: `bin/pworker.mjs` (`job` commands), `lib/control.mjs`, `lib/control-routes
 
 | Command | What it does |
 | --- | --- |
+| `pworker job submit TASK.md --purpose P --rows ROWS.jsonl [--cwd DIR] [--parallel N]` | Runs a phase map once per row: a workflow job, the usual way for a multi-step process ([workflows](workflows.md)) |
 | `pworker job run --purpose P [--name N] [--priority C] [--cwd DIR] [--out FILE[,FILE]] -- COMMAND [ARGS...]` | Starts a script that makes the model calls, as a job (below) |
 | `pworker job batch --model M --in REQUESTS.jsonl --out ANSWERS.jsonl --purpose P [--kind K] [--parallel N] [--name N]` | pworker itself sends every request of a JSONL file to virtual model M and writes the answers |
 | `pworker job wait ID [ID ...]` or `--all` `[--timeout SECONDS]` | Blocks until the jobs end, then prints a summary |

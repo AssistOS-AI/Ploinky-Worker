@@ -2,6 +2,8 @@
 
 Ploinky Workers is a single CLI and JavaScript library for deterministic, phased model tasks. The command is `pworker`. It manages an independent local proxy for remote and local model providers.
 
+**Running a multi-step LLM process (write, check, judge, repair, store)?** Read [Using pworker as a workflow engine](docs/workflows.md): one workflow job per process, batched model phases, a complete example.
+
 Start with the [HTML documentation](docs/index.html): [concepts](docs/concepts.html), [batching](docs/batching.html), and the [CLI guide](docs/guide.html). See [PWORKER.md](PWORKER.md) for the repository's technical reference.
 
 Install from the open source repository with `git clone https://github.com/AssistOS-AI/Ploinky-Worker.git`, then run `cd Ploinky-Worker && npm link && pworker`. Node.js 22.13 or newer is required.
@@ -30,6 +32,7 @@ virtual model is down, the request and its job fail at once.
 | --- | --- |
 | [docs/cli-upstreams.md](docs/cli-upstreams.md) | Adapters and how to add one; lanes: parallelism, fillSlots, caps, health, canaries, quotas |
 | [docs/virtual-models.md](docs/virtual-models.md) | Pools and their modes, spill, late capped fallbacks, fail-fast, routes by purpose and task kind |
+| [docs/workflows.md](docs/workflows.md) | Workflow jobs: phase maps per row, model, code and host phases, batching, a complete example, priorities, GPU jobs |
 | [docs/jobs.md](docs/jobs.md) | `job run`, `job batch`, `job wait`, progress, fail-fast |
 
 ## Hardware caps
