@@ -4,7 +4,7 @@ import './home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync as require_mkdir, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createProxy, normalizeConfig } from '../lib/core.mjs';
@@ -156,18 +156,18 @@ test('opencode and copilot through the proxy with fake clients', async () => {
   } finally { await t.close(); }
 });
 
+const laneStates = async (base) => Object.fromEntries((await (await fetch(base + '/health')).json()).lanes.members.map((x) => [x.upstream, x]));
 const FORMAT = { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' };
 test('pool: spreads over members, disables a member that breaks the format or hits a rate limit, retries elsewhere', async () => {
   const t = await setup({
     a: fakeUp('good'), b: fakeUp('good'), nf: fakeUp('noformat'), rl: fakeUp('limited', { retry: { max: 3, baseMs: 10, maxWaitMs: 60000 } }),
-    pool: { kind: 'pool', timers: false, members: [{ upstream: 'a', lanes: 2 }, { upstream: 'b', lanes: 2 }, { upstream: 'nf' }, { upstream: 'rl' }], answerFormats: FORMAT, health: { maxFormatFailures: 2 }, lanes: { start: 2 } },
-  });
+    pool: { kind: 'pool', members: ['a', 'b', 'nf', 'rl'], answerFormats: FORMAT },
+  }, { extra: { lanes: { timers: false, start: 2, health: { maxFormatFailures: 2 }, members: { a: { lanes: 2 }, b: { lanes: 2 } } } } });
   try {
     // a caller that waits for capacity and names the pool as its fallback: a member's 429 still goes back to the pool at once
     const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => chat(t.base, '/u/pool/v1/chat/completions', `item ${i} WRONGCASE`, { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-wait-for-capacity': '1', 'x-pworker-fallback-to': 'pool' })));
     for (const r of answers) { assert.equal(r.status, 200); assert.match((await r.json()).choices[0].message.content, /GOAL wrong/); assert.match(r.headers.get('x-pworker-pool-member'), /^(a|b)$/); }
-    const st = (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool;
-    const m = Object.fromEntries(st.members.map((x) => [x.upstream, x]));
+    const m = await laneStates(t.base);
     assert.equal(m.rl.enabled, false); assert.match(m.rl.reason, /rate limited/);
     assert.equal(m.nf.enabled, false); assert.match(m.nf.reason, /answer format/);
     assert.ok(m.a.served > 0 && m.b.served > 0, 'both good members served');
@@ -177,8 +177,8 @@ test('pool: spreads over members, disables a member that breaks the format or hi
 test('pool: quality bars per task kind route only to members above the bar', async () => {
   const t = await setup({
     hi: fakeUp('good'), lo: fakeUp('good'),
-    pool: { kind: 'pool', timers: false, members: [{ upstream: 'hi', quality: { 'goal-judge': 0.9 } }, { upstream: 'lo', quality: { 'goal-judge': 0.5, refs: 0.9 } }], bars: { 'goal-judge': 0.8 } },
-  });
+    pool: { kind: 'pool', members: [{ upstream: 'hi', quality: { 'goal-judge': 0.9 } }, { upstream: 'lo', quality: { 'goal-judge': 0.5, refs: 0.9 } }], bars: { 'goal-judge': 0.8 } },
+  }, { extra: { lanes: { timers: false } } });
   try {
     for (let i = 0; i < 4; i++) assert.equal((await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'goal-judge' })).headers.get('x-pworker-pool-member'), 'hi');
     const r = await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'unknown-kind' });
@@ -190,17 +190,17 @@ test('pool: canaries catch a drifting member, a test after the cool-down brings 
   rmSync(FLAG, { force: true });
   const t = await setup({
     good: fakeUp('good'), liar: fakeUp('liar'),
-    pool: { kind: 'pool', timers: false, members: ['good', 'liar'], answerFormats: FORMAT, canaries: { file: canaryFile, every: 1, window: 4, minSamples: 4, minAccuracy: 0.75, probe: 4 }, health: { cooldownMs: 1 } },
-  });
+    pool: { kind: 'pool', members: ['good', 'liar'], answerFormats: FORMAT },
+  }, { extra: { lanes: { timers: false, canaries: { file: canaryFile, every: 1, window: 4, minSamples: 4, minAccuracy: 0.75, probe: 4 }, health: { cooldownMs: 1 } } } });
   try {
     for (let i = 0; i < 24; i++) await chat(t.base, '/u/pool/v1/chat/completions', 'x', { 'x-pworker-task-kind': 'goal-judge' });
     let liar;
-    for (let k = 0; k < 50; k++) { liar = (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool.members.find((m) => m.upstream === 'liar'); if (!liar.enabled) break; await new Promise((r) => setTimeout(r, 50)); }
+    for (let k = 0; k < 50; k++) { liar = (await laneStates(t.base)).liar; if (!liar.enabled) break; await new Promise((r) => setTimeout(r, 50)); }
     assert.equal(liar.enabled, false); assert.match(liar.reason, /canary accuracy/);
     writeFileSync(FLAG, 'fixed');
     // the probe passes only when every canary kind is answered right: canaries are random, so a few ticks may be needed
-    const health = async () => (await (await fetch(t.base + '/health')).json()).upstreams.pool.pool.members.find((m) => m.upstream === 'liar');
-    for (let k = 0; k < 5 && !(await health()).enabled; k++) { await new Promise((r) => setTimeout(r, 5)); await t.p.pools.pool.tick(); }
+    const health = async () => (await laneStates(t.base)).liar;
+    for (let k = 0; k < 5 && !(await health()).enabled; k++) { await new Promise((r) => setTimeout(r, 5)); await t.p.lanes().tick(); }
     assert.equal((await health()).enabled, true);
   } finally { rmSync(FLAG, { force: true }); await t.close(); }
 });
@@ -209,15 +209,15 @@ test('pool: two members must agree; a split is decided by a third; no majority i
   rmSync(FLAG, { force: true });
   const t = await setup({
     g1: fakeUp('good'), g2: fakeUp('good'), liar: fakeUp('liar'),
-    pool: { kind: 'pool', timers: false, members: ['g1', 'liar', 'g2'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
-    duo: { kind: 'pool', timers: false, members: ['g1', 'liar'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
-  });
+    pool: { kind: 'pool', members: ['g1', 'liar', 'g2'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
+    duo: { kind: 'pool', members: ['g1', 'liar'], agreeKeys: { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' } },
+  }, { extra: { lanes: { timers: false } } });
   try {
     for (let i = 0; i < 3; i++) {
       const r = await chat(t.base, '/u/pool/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-agree': '2' });
       assert.equal(r.status, 200);
       assert.match((await r.json()).choices[0].message.content, /GOAL wrong/);
-      assert.match(r.headers.get('x-pworker-agreement'), /^2\/(2|3)$/);
+      assert.match(r.headers.get('x-pworker-consensus'), /^(agree|arbiter)$/);
     }
     const s = await chat(t.base, '/u/duo/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-agree': '2' });
     assert.equal(s.status, 409);
@@ -235,8 +235,8 @@ test('request fallback: a dead or held upstream sends the request to the pool; o
     dead: { baseUrl: `http://127.0.0.1:${deadPort}`, noKey: true, retry: { max: 0, max5xx: 0 } },
     busy: { baseUrl: `http://127.0.0.1:${slowPort}`, noKey: true, limits: { maxConcurrent: 1 } },
     a: fakeUp('good'),
-    pool: { kind: 'pool', timers: false, members: ['a'] },
-  }, { control });
+    pool: { kind: 'pool', members: ['a'] },
+  }, { control, extra: { lanes: { timers: false } } });
   try {
     const r = await chat(t.base, '/u/dead/v1/chat/completions', 'x', { 'x-pworker-fallback-to': 'pool' });
     assert.equal(r.status, 200, await r.clone().text()); assert.equal(r.headers.get('x-pworker-pool-member'), 'a');
@@ -255,6 +255,78 @@ test('request fallback: a dead or held upstream sends the request to the pool; o
     const [f, o] = await Promise.all([first, second]);
     assert.equal(f.status, 200); assert.equal(o.headers.get('x-pworker-pool-member'), 'a');
   } finally { await t.close(); slow.close(); slow.closeAllConnections?.(); }
+});
+
+test('pool modes: first keeps order; consensus asks the arbiter on a split and records every answer', async () => {
+  rmSync(FLAG, { force: true });
+  const KEY = { 'goal-judge': '(?m)^\\d+ GOAL (ok|wrong)' };
+  const t = await setup({
+    g1: fakeUp('good'), g2: fakeUp('good'), liar: fakeUp('liar'), arb: fakeUp('good'),
+    firsts: { kind: 'pool', mode: 'first', members: ['g2', 'g1'] },
+    judge: { kind: 'pool', mode: 'consensus', members: ['g1', 'liar'], arbiter: 'arb', agreeKeys: KEY },
+    pair: { kind: 'pool', mode: 'consensus', members: ['g1', 'g2'], arbiter: 'arb', agreeKeys: KEY },
+  }, { extra: { lanes: { timers: false } } });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await chat(t.base, '/u/firsts/v1/chat/completions', 'x')).headers.get('x-pworker-pool-member'), 'g2');
+    const r = await chat(t.base, '/u/judge/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge', 'x-pworker-purpose': 'test-judge' });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-pworker-consensus'), 'arbiter');
+    assert.match((await r.json()).choices[0].message.content, /GOAL wrong/, 'the arbiter sides with the right engine');
+    const a = await chat(t.base, '/u/pair/v1/chat/completions', 'WRONGCASE', { 'x-pworker-task-kind': 'goal-judge' });
+    assert.equal(a.headers.get('x-pworker-consensus'), 'agree');
+    const file = readdirSync(t.dataDir).find((f) => f.startsWith('consensus-'));
+    const recs = readFileSync(join(t.dataDir, file), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(recs.length, 2);
+    assert.equal(recs[0].outcome, 'arbiter'); assert.equal(recs[0].purpose, 'test-judge'); assert.equal(recs[0].answers.length, 2); assert.equal(recs[0].arbiter.upstream, 'arb'); assert.equal(recs[0].chosen, 'g1');
+    assert.equal(recs[1].outcome, 'agree'); assert.equal(recs[1].arbiter, undefined);
+  } finally { await t.close(); }
+});
+
+test('consensus per line: only the differing lines go to the arbiter', async () => {
+  rmSync(FLAG, { force: true });
+  const t = await setup({
+    g1: fakeUp('good'), liar: fakeUp('liar'), arb: fakeUp('good'),
+    judge: { kind: 'pool', mode: 'consensus', members: ['g1', 'liar'], arbiter: 'arb', unit: 'line' },
+  }, { extra: { lanes: { timers: false } } });
+  try {
+    const r = await chat(t.base, '/u/judge/v1/chat/completions', 'WRONGCASE');
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).choices[0].message.content, '1 g1 ok\n1 GOAL wrong none it says nothing');
+    const file = readdirSync(t.dataDir).find((f) => f.startsWith('consensus-'));
+    const rec = JSON.parse(readFileSync(join(t.dataDir, file), 'utf8').trim());
+    assert.equal(rec.outcome, 'arbiter-lines'); assert.equal(rec.differing_lines, 1);
+  } finally { await t.close(); }
+});
+
+test('routes: a purpose goes to its engine chain; the named upstream is the last resort', async () => {
+  rmSync(FLAG, { force: true });
+  const t = await setup({
+    local: fakeUp('good'), down: fakeUp('broken'), g1: fakeUp('good'),
+  }, { extra: { lanes: { timers: false }, routes: { 'judge-*': { mode: 'spread', members: ['g1'] }, 'dead-*': { members: ['down'] } } } });
+  try {
+    const r = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'judge-goals' });
+    assert.equal(r.headers.get('x-pworker-pool-member'), 'g1');
+    assert.equal(r.headers.get('x-pworker-pool'), 'route:judge-*');
+    const o = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'other' });
+    assert.equal(o.status, 200); assert.equal(o.headers.get('x-pworker-pool'), null, 'a purpose without a route goes where it was sent');
+    const d = await chat(t.base, '/u/local/v1/chat/completions', 'x', { 'x-pworker-purpose': 'dead-x' });
+    assert.equal(d.status, 200, 'a route whose engines fail falls back to the upstream the client named');
+    assert.match((await d.json()).choices[0].message.content, /GOAL ok/);
+  } finally { await t.close(); }
+});
+
+test('vibe adapter: one turn, no tools, price from the configured rate when vibe reports none', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pworker-vibe-'));
+  try {
+    const up = { price: { inputPerM: 1, cachedPerM: 0.1, outputPerM: 2 } };
+    const b = ADAPTERS.vibe.build({ up, model: 'deepseek-x', prompt: 'hi', dir: d });
+    assert.deepEqual(b.args.slice(b.args.indexOf('--enabled-tools'), b.args.indexOf('--enabled-tools') + 2), ['--enabled-tools', 'none']);
+    assert.ok(b.args.includes('--max-turns') && b.args[b.args.indexOf('--max-turns') + 1] === '1');
+    require_mkdir(join(d, 'out'));
+    writeFileSync(join(d, 'out', 'export.json'), JSON.stringify({ usage: { input_tokens: 1000, cached_input_tokens: 400, output_tokens: 10 }, cost_usd: 0, steps: 1, error: null }));
+    const r = ADAPTERS.vibe.parse({ stdout: 'Blue\n', stderr: '', code: 0, dir: d, up });
+    assert.equal(r.text, 'Blue'); assert.equal(r.usd, +((600 * 1 + 400 * 0.1 + 10 * 2) / 1e6).toFixed(6));
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test('phase request options: fallback, overflowMs, taskKind, agree', () => {

@@ -539,9 +539,22 @@ function formatControlStatus(st) {
   else if (!gw.current) lines.push('  none so far');
   else lines.push(`  ${gw.current.id} ${gw.current.state}${gw.open ? ' (open)' : ''}: ${gw.current.reason}${gw.current.error ? `; ${gw.current.error}` : ''}`);
   const cost = Object.entries(st.costByPurpose24h ?? {});
-  lines.push('', 'Cost of paid upstreams per purpose, last 24 h');
+  const ln = st.lanes;
+  if (ln?.members?.length) {
+    lines.push('', `Lanes (engines behind pools and routes): ${ln.lanes_enabled} enabled lanes, ${ln.canaries} canaries`);
+    for (const m of ln.members) {
+      const can = Object.entries(m.canary ?? {}).map(([k, c]) => `${k} ${c.accuracy ?? '-'} on ${c.n}`).join(', ');
+      lines.push(`  ${m.upstream}: ${m.enabled ? `on, ${m.lanes}/${m.max_lanes} lanes, ${m.active} busy` : `OFF until ${m.disabled_until}: ${m.reason}`}; served ${fmtNum(m.served)}, failed ${fmtNum(m.failed)}, rate limited ${fmtNum(m.rate_limited)}, timeouts ${fmtNum(m.timeouts)}${can ? `; canaries ${can}` : ''}`);
+    }
+    for (const p of [...(ln.pools ?? []), ...(ln.routes ?? [])]) lines.push(`  pool ${p.name} (${p.mode}): ${p.members.join(', ')}${p.arbiter ? `; arbiter ${p.arbiter}` : ''}${p.fallback?.length ? `; fallback ${p.fallback.join(', ')}` : ''}; ${p.lanes_enabled} lanes on`);
+  }
+  lines.push('', 'Cost of paid upstreams and command-line clients per purpose, last 24 h');
   if (!cost.length) lines.push('  (none)');
-  for (const [purpose, c] of cost) lines.push(`  ${purpose}: $${c.usd.toFixed(4)}, ${fmtNum(c.requests)} requests, tokens in ${fmtNum(c.inTokens)} out ${fmtNum(c.outTokens)}`);
+  for (const [purpose, c] of cost) {
+    lines.push(`  ${purpose}: $${c.usd.toFixed(4)}${c.credits ? `, ${c.credits} credits` : ''}, ${fmtNum(c.requests)} requests, tokens in ${fmtNum(c.inTokens)} out ${fmtNum(c.outTokens)}`);
+    const by = Object.entries(c.byUpstream ?? {});
+    if (by.length > 1) for (const [u, b] of by) lines.push(`    ${u}: ${fmtNum(b.requests)} requests${b.errors ? ` (${b.errors} failed)` : ''}, $${b.usd.toFixed(4)}${b.credits ? `, ${b.credits} credits` : ''}`);
+  }
   return lines.join('\n') + '\n';
 }
 async function controlStatus() {
