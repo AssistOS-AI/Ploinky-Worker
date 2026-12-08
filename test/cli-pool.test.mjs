@@ -604,6 +604,19 @@ test('rate pacing: engines of one account share an even rate; a refusal teaches 
   } finally { await t.close(); }
 });
 
+test('throttle: while an engine with throttle waits for its reset, other requests queue on it instead of moving to a later engine', async () => {
+  rmSync(join(dir, 'reset-count'), { force: true });
+  const t = await setup({ th: fakeUp('resetsoon', { retryAfterMs: 2000 }), late: fakeUp('good'), p: { kind: 'pool', mode: 'first', spill: false, members: ['th', 'late'], onAllDown: 'fail' } },
+    { extra: { lanes: { timers: false, members: { th: { lanes: 2, throttle: { backoffMs: [60_000], jitter: 0, budgetMs: 120_000 } } } } } });
+  try {
+    const a = chat(t.base, '/u/p/v1/chat/completions', 'a');
+    await new Promise((r) => setTimeout(r, 700));
+    const b = await chat(t.base, '/u/p/v1/chat/completions', 'b');
+    assert.equal(b.headers.get('x-pworker-upstream'), 'th', 'the later engine did not take it');
+    assert.equal((await a).headers.get('x-pworker-upstream'), 'th');
+  } finally { await t.close(); }
+});
+
 test('throttle: past its budget the engine is switched off and the request moves to the next engine', async () => {
   const t = await setup({ q: fakeUp('quota', { quotaRetryAfterMs: 50 }), g: fakeUp('good'), p: { kind: 'pool', mode: 'first', members: ['q', 'g'] } },
     { extra: { lanes: { timers: false, members: { q: { lanes: 2, throttle: { backoffMs: [100], jitter: 0, budgetMs: 350 } } } } } });
