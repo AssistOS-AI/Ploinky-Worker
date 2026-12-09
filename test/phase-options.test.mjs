@@ -42,6 +42,10 @@ test('question: a single request reads prefix, item, question; a batch reads pre
   w1.enqueue(task, { input: 'z' }); await w1.flush();
   assert.equal(one[0].o.prompt, 'Classify the word.\nINPUT:\nz\n\nQuestion: which class is it?');
   assert.equal(batchPrompt('P\nDATA:\n', [{ id: '1', input: 'x' }], 'json', 'Q?').split('\n').at(-1), 'Q?');
+  // lines: the question is the answer of one request, before the batch rule; a reminder of the line format closes the prompt
+  const lp = batchPrompt('P\nDATA:\n', [{ id: 'r1', input: 'x' }, { id: 'r2', input: 'y' }], 'lines', 'Q?');
+  assert.ok(lp.indexOf('Q?') < lp.indexOf('one line per request') && lp.indexOf('one line per request') < lp.indexOf('DATA:'));
+  assert.match(lp.split('\n').at(-1), /^Answer format of this reply: 2 lines.*\(r1, r2\)/);
   // placeholders are refused in the question of a batched phase (one question for every request), allowed in a single phase
   assert.throws(() => validateTask({ begin: { tier: 'small', batch: true, template: 'T ${input}', question: 'about ${input}?' } }), /no \$\{name\} placeholders/);
   validateTask({ begin: { tier: 'small', template: 'T ${input}', question: 'about ${input}?' } });

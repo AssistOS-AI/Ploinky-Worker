@@ -22,7 +22,7 @@ const phase = (extra = {}) => ({ begin: { tier: 'small', batch: true, template: 
  */
 function fakeClient({ wrongAbove = Infinity, invalidIn = () => false, calls = [] } = {}) {
   const answer = (w, n, k) => (invalidIn(w, n) ? {} : { label: n > wrongAbove && k % 2 ? w.toLowerCase() : w.toUpperCase() });
-  const batchOf = (prompt) => JSON.parse(prompt.split('\n').at(-1));
+  const batchOf = (prompt) => JSON.parse(prompt.split('\n').findLast((l) => l.startsWith('[{"id"')));
   return {
     calls,
     json: async (o) => { const list = batchOf(o.prompt); calls.push({ kind: 'json', n: list.length, cache: o.cache }); return { ok: true, status: 200, ms: 1000 + 100 * list.length, usage: { in: 10, out: 5 * list.length }, json: { results: Object.fromEntries(list.map((x, k) => [x.id, answer(x.input, list.length, k)])) } }; },
@@ -138,7 +138,7 @@ test('validate: one sandbox run checks all answers of a response; return values,
   assert.deepEqual(out, [{ ok: false, reason: 'validate returned false' }, { ok: false, reason: 'two' }, { ok: false, reason: 'three' }, { ok: false, reason: 'validate failed: four' }, { ok: true }]);
 });
 
-test('compact answers (format lines): one line per id, numbered ids, a missing line is asked again', async () => {
+test('compact answers (format lines): one line per id, ids r1..rn, a missing line is asked again', async () => {
   const client = fakeClient();
   const w = new Pworker({ client, config: { ...config, batching: { small: { enabled: true, maxItems: 5, maxInputChars: 1e9 } } }, home: tmp(), calibrator: createBatchCalibrator({}) });
   const task = phase({ calibrate: { format: 'lines', enabled: false } });
@@ -151,6 +151,18 @@ test('compact answers (format lines): one line per id, numbered ids, a missing l
   assert.equal(parseLines('1 yes\n7 no', ['1', '2']).problem, 'unexpected id');
   assert.equal(parseLines('1 yes\n1 no', ['1', '2']).problem, 'malformed');
   assert.equal(parseLines('1 yes', ['1'], 'length').problem, 'truncated');
+  // tolerated forms (the raw answers of the semantic-goal run of 2026-12-08): fences and prose, an id alone on its line, a JSON
+  // answer over several lines, several requests on one line after " | ", the whole reply as one JSON object keyed by the ids
+  const ids = ['r1', 'r2'];
+  assert.deepEqual(Object.fromEntries(parseLines('```text\nHere are the answers:\n**r1**: yes\n- r2) no\n```\nDone.', ids).results), { r1: 'yes', r2: 'no' });
+  assert.deepEqual(Object.fromEntries(parseLines('r1\n{"1": "a",\n "absorbed": {}}\nr2 {"1": "b"}\nThat is all.', ids).results), { r1: { 1: 'a', absorbed: {} }, r2: { 1: 'b' } });
+  assert.deepEqual(Object.fromEntries(parseLines('r1 g1 ok | g1 ok GOAL ok | r2 g1 type GOAL ok', ids).results), { r1: 'g1 ok | g1 ok GOAL ok', r2: 'g1 type GOAL ok' });
+  assert.deepEqual(Object.fromEntries(parseLines('{"r1": {"1": "a"}, "r2": {"1": "b"}}', ids).results), { r1: { 1: 'a' }, r2: { 1: 'b' } });
+  // per item: an id answered twice differently is asked again, the others are kept; lines without ids carry no answer
+  assert.deepEqual(parseLines('r1 yes\nr1 no\nr2 ok', ids).missing, ['r1']);
+  assert.equal(parseLines('g1 ok q1 ok GOAL ok | g1 ok GOAL ok', ids).problem, 'malformed');
+  assert.equal(parseLines('r1 yes\nr3 no', ids).problem, 'unexpected id');
+  assert.equal(parseLines('{"r1": "a", "r9": "b"}', ids).problem, 'unexpected id');
   assert.equal(parseCombined('{"results":{"a":1,"b":2}}', ['a']).problem, 'unexpected id');
   assert.ok(agree({ v: 'A', x: 1 }, { v: 'A', x: 2 }, ['v']));
   assert.ok(!agree({ v: 'A' }, { v: 'B' }));

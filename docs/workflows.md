@@ -254,7 +254,14 @@ a call with one small item wastes most of it. Ten items in one call cost about t
 How a batched call works:
 
 - pworker sends the shared prefix once, then a JSON list of `{id, input}`; the model answers
-  `{"results": {"<id>": answer}}`. With `calibrate.format: "lines"`, one line per item.
+  `{"results": {"<id>": answer}}`. With `calibrate.format: "lines"`, one line per item, `r1 <answer>`, `r2 <answer>`, ...
+  There the phase's `question` is given as the answer format of one request, before the batch rule, and a reminder of the
+  line format ends the prompt (a question left last was read as the format of the whole reply).
+- The line reader tolerates code fences, prose lines, an id alone on its line, a JSON answer over several lines, several
+  requests on one line after ` | `, and a reply written as one JSON object keyed by the ids. An id answered twice
+  differently is asked again; the other answers of the reply are kept.
+- `new Pworker({onBatchAnswer})` receives every batched reply (raw text, ids, problem, missing and invalid ids): a record
+  of why batches split.
 - Each answer goes back to its row, which continues on its own.
 - Items missing from an answer, and invalid ones, are asked again in a smaller group, then alone.
 - An answer that is cut or unreadable is split in halves and asked again, down to single items.
