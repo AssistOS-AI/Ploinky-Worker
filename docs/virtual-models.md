@@ -5,7 +5,7 @@ picks a pool by the `model` field of an ordinary OpenAI request, so the pool act
 `"model": "judge"` or `"model": "writer"`, is served by that engine chain, whatever upstream the URL names. Each engine
 stays addressable alone (`/u/<engine>`).
 
-Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`.
+Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`, `test/pool-queue-move.test.mjs`.
 
 ## A pool
 
@@ -42,6 +42,16 @@ Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`
 
 When every lane of the spill members is busy, a request goes to the member whose queue clears first, so a fast engine
 takes more of the work than a slow one. The mean answer time per engine is shared by all pools.
+
+A request already waiting in a member's queue (not yet sent) moves to another member of its pool:
+
+| When | Where |
+| --- | --- |
+| Its member is off, over its limits, or held, paused or throttled longer than 2 minutes (e.g. a used-up quota) | The best other usable member, as for a new request |
+| Its member is only busy, and its lanes shrank since the request was queued, or it waited `lanes.move.afterMs` (default 10 s) | Only a member with a free lane that the pool would also use for being busy: the same tier, within `spillMembers`, never with `spill: false` |
+
+The member's queue is offered head first (its priority order). A moved request is taken out of the queue before it starts,
+so it never also runs at the member it left. `lanes.move.checkMs` (default 1 s) is how often the queues are checked.
 
 For `unit: "item"`, the agreement key has two groups, (item id)(verdict), e.g. `(?m)^\W*(\d+)\W+VERDICT\W+(ok|wrong)`;
 an answer's lines starting with an item id belong to that item.
