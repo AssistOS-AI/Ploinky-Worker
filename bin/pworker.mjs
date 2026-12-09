@@ -16,7 +16,7 @@ import { resolveUpstream } from '../lib/settings.mjs';
 import { HELP } from '../lib/pworker/help.mjs';
 import { liveServer, readServerRecord } from '../lib/server.mjs';
 import { fileURLToPath } from 'node:url';
-import { readUserConfig as adminReadUserConfig, saveUserConfig as adminSaveUserConfig, saveModelLimits as adminSaveModelLimits, proxyPid, startProxy as adminStartProxy, stopProxyResult as adminStopProxyResult, restartProxy as adminRestartProxy } from '../lib/pworker/admin.mjs';
+import { readUserConfig as adminReadUserConfig, saveUserConfig as adminSaveUserConfig, saveModelLimits as adminSaveModelLimits, proxyPid, startProxy as adminStartProxy, stopProxyResult as adminStopProxyResult, restartProxy as adminRestartProxy, drainProxyResult, reloadProxy } from '../lib/pworker/admin.mjs';
 import { readRecords, summarize, formatSummary, parseSince } from '../lib/metrics.mjs';
 import { isEngineCommand, runEngineVerb } from '../lib/pworker/models-cli.mjs';
 
@@ -59,7 +59,7 @@ const takeQueue = () => withQueueLock(() => {
 });
 // Text that names a task file (an existing path, or a single word ending in .json/.md/.markdown/.mjs) is stored as an absolute path at queue time.
 const isTaskFile = (request) => /\.(mjs|json|md|markdown)$/.test(request) && (fs.existsSync(request) || !/\s/.test(request.trim()));
-const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', 'priority', '_execute-batch', '_run-job', '_run-batch']);
+const KNOWN_COMMANDS = new Set(['help', 'status', 'serve', 'start', 'stop', 'reload', 'stats', 'models', 'provider', 'tier', 'queue', 'run', 'flush', 'job', 'gpu-window', 'gpu-job', 'wait', 'events', 'priority', '_execute-batch', '_run-job', '_run-batch']);
 
 // `pworker stats`: request metrics read from the request log of this home (no running proxy needed).
 function printStats({ since = option('since', '24h'), provider = option('provider'), asJson = args.includes('--json'), by = option('by') } = {}) {
@@ -900,7 +900,24 @@ async function main() {
     return;
   }
   if (command === 'start') { await startProxy(); console.log('Proxy started.'); return; }
+  if (command === 'stop' && args.includes('--drain')) {
+    // finish the requests in progress (none is cut and paid again), take no new ones, then stop
+    const timeoutS = Number(option('timeout', '600'));
+    if (!(timeoutS >= 0)) throw new Error('--timeout takes a number of seconds');
+    const r = await drainProxyResult({ timeoutS });
+    console.log(r.state === 'not-running' ? 'The proxy is not running.' : r.state === 'stopped' ? `Proxy drained (${r.inFlight} requests were in progress) and stopped.` : `The proxy (pid ${r.pid}) is still running ${timeoutS} s after the drain began; see its log. Run pworker stop to stop it now.`);
+    if (r.state === 'still-running') process.exitCode = 1;
+    return;
+  }
   if (command === 'stop') { const message = await stopMessage(); console.log(message); if (message.includes('still running')) process.exitCode = 1; return; }
+  if (command === 'reload') {
+    // the running proxy re-reads config.json and applies it in place; an invalid configuration changes nothing
+    const r = await reloadProxy();
+    if (!r) { console.log('The proxy is not running.'); process.exitCode = 1; return; }
+    console.log((r.summary ?? []).join('\n'));
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
   if (command === 'stats' && !args.includes('--proxy')) { printStats(); return; }
   // The engine verbs of `models` (catalog, run, status, ...). `hf-token` only writes a file and never needs the proxy; the others start it
   // when none runs, unless PWORKER_AUTOSTART=0 (as for the client, lib/client.mjs): then they use the proxy that runs, or say there is none
@@ -1012,6 +1029,6 @@ async function main() {
     if (failed.length || results.some((r) => !r.ok)) process.exitCode = 1;
     return;
   }
-  console.log('pworker [run <task.json|task.md|request|-> --input text|JSON [--cwd DIR] [--async]] | --status [TASK_ID] | queue <task> --input ... [--cwd DIR] | queue list|clear | flush [--async] | start | stop | serve | stats [--since 1h|24h|7d] [--provider P] [--by hour|day] [--json] [--proxy] | models [start|stop <local>|catalog|runners|run|stop|status|...] | provider <name> --endpoint URL --key KEY --rpm N | tier <name> --provider P --model ID [--batch]');
+  console.log('pworker [run <task.json|task.md|request|-> --input text|JSON [--cwd DIR] [--async]] | --status [TASK_ID] | queue <task> --input ... [--cwd DIR] | queue list|clear | flush [--async] | start | stop [--drain [--timeout S]] | reload | serve | stats [--since 1h|24h|7d] [--provider P] [--by hour|day] [--json] [--proxy] | models [start|stop <local>|catalog|runners|run|stop|status|...] | provider <name> --endpoint URL --key KEY --rpm N | tier <name> --provider P --model ID [--batch]');
 }
 main().catch((e) => { console.error(e.message); process.exitCode = 1; });

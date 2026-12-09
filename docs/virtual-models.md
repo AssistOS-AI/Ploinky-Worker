@@ -5,7 +5,8 @@ picks a pool by the `model` field of an ordinary OpenAI request, so the pool act
 `"model": "judge"` or `"model": "writer"`, is served by that engine chain, whatever upstream the URL names. Each engine
 stays addressable alone (`/u/<engine>`).
 
-Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch). Tests: `test/cli-pool.test.mjs`, `test/pool-queue-move.test.mjs`.
+Code: `lib/pool.mjs`, `lib/core.mjs` (dispatch), `lib/reload.mjs` (hot reload). Tests: `test/cli-pool.test.mjs`,
+`test/pool-queue-move.test.mjs`, `test/hot-reload.test.mjs`.
 
 ## A pool
 
@@ -150,3 +151,56 @@ upstream the client named). A key starting with `_` is ignored. The file is read
 - `x-pworker-job`: the job the request belongs to ([jobs](jobs.md)).
 
 In a task phase the same options are request options: `{"fallback": "...", "overflowMs": 60000, "taskKind": "verdict", "agree": 2}`.
+
+## Changing the configuration of a running proxy
+
+`pworker reload` (or `kill -HUP <pid>` of the proxy) makes the running proxy read its configuration layers again and apply
+them in place. Use it for pool members and their order, modes, `spill`, `spillMembers`, tiers, caps, lane targets, rate
+pacing, throttling, answer formats, canaries, new or removed providers and pools. A restart (`pworker stop` + `serve`) would
+cut the calls in progress (paid again when retried) and lose the state kept in memory.
+
+The new configuration is checked whole first. On any error (a JSON error, a pool member or fallback that is not a provider,
+a nested pool, an unknown mode, a regex that does not compile, a canary file that cannot be read, a bad limit, rate or
+throttle value), nothing changes: the proxy keeps its configuration and the command prints the errors and exits 1.
+
+| Kept across a reload | |
+| --- | --- |
+| Requests | Running requests finish where they run; queued ones stay in their queue |
+| Queues | The same queue per provider: its start history (rate windows), 429 pause and adaptive factor |
+| Lanes | Lanes in use, ceilings, health (disabled engines and cool-downs), canary windows, probe state, counters |
+| Accounts | Rate pacing history: sends, holds, the probe after a refusal, the learned rate |
+| Jobs | Jobs, tasks, holds and throttles |
+
+| Change | Effect |
+| --- | --- |
+| Pool order, mode, spill | New requests use the new settings; a request still choosing a member sees them at its next choice |
+| Member left a pool | Its requests of that pool still queued move to the pool's other members |
+| Provider removed | It takes no new request; pool requests queued at it move to other members; its running requests (and queued direct ones) finish there; then its queue is dropped |
+| Provider added | Ready at once; its queue starts from the request log of the last hour, as after a restart |
+| Lanes `lanes`, `start` | Lanes in use are clamped to the new maximum and raised to the new floor |
+| `rate.perMinute` | A newly configured rate is in force at once; other rate settings change, the history stays |
+| `enabled: false` | The engine is switched off; removing it switches back on an engine the configuration had switched off |
+
+Settings read only at start are not applied and are listed as needing a restart: `server.port`, `server.host`,
+`dataDir`, `cacheDir`, `auditDir`, `logDir`, `taskHome`, `baseDir`, `audit`, `localLlm`, `neverStartModels`,
+`gpuWindow`, `scheduler`, `hostOps`, `priorities` (the file path; the file itself is read again when it changes), and a
+provider whose local model server (`start`) or local-llm engine would have to start, stop or restart. The output is a
+short summary, also written to the proxy's log:
+
+```
+configuration reloaded: 2 changes
+  pool judge: members devin-swe2, agy -> agy, devin-swe2
+  lanes.members.agy.lanes: 2 -> 4
+```
+
+Both `pworker reload` and `pworker stop --drain` call `POST /v1/control/reload` and `POST /v1/control/drain`, which need
+the proxy token when one is set and are refused (403) from another machine.
+
+## Stopping without cutting requests
+
+`pworker stop --drain [--timeout S]`: the proxy takes no new request (a client gets 503 `draining` with `retry-after`,
+which clients that wait for capacity retry, reaching the next proxy), lets the requests in progress finish for at most S
+seconds (default 600), then stops as `pworker stop` does (tasks handed to the next proxy, local models stopped). Model
+calls of tasks running inside the proxy are held, not refused, so a task is resumed by the next proxy instead of failing.
+Requests still running at the timeout are cut.
+
