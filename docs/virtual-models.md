@@ -126,6 +126,77 @@ to the regular engines behind it (or fails with `onAllDown: "fail"`).
   "plan-strong": { "lanes": 2, "dailyCap": { "usd": 2 } } } }
 ```
 
+## Paid APIs as members: Anthropic and OpenAI
+
+An HTTP provider with `api` is a paid API that pools can use like any engine: the pool sends its usual OpenAI request
+(`/v1/chat/completions`) and the provider answers an OpenAI chat completion. Code: `lib/api-upstream.mjs`. Tests (a local
+mock server, never a real API): `test/api-upstream.test.mjs`.
+
+| Field | Meaning |
+| --- | --- |
+| `api` | `anthropic` (the Messages API, translated) or `openai` (an OpenAI-compatible API, passed through) |
+| `baseUrl` | Default `https://api.anthropic.com` or `https://api.openai.com` |
+| `model`, `modelList` | The model it runs; a request naming another model (e.g. the pool's name) gets `model` |
+| `keyVar`, `envFile` | The key's variable and the file it is read from (the process environment wins); never in the configuration |
+| `workspaceVar` | Anthropic, optional: a variable holding a workspace id, sent as `anthropic-workspace-id` (needed only for a key not scoped to one workspace); while it has no value the provider is off ("no workspace id") |
+| `price` | `{inputPerM, cachedPerM, cacheWritePerM, outputPerM}` USD per million tokens: each answer gets `usage.cost` |
+| `maxPricePerCall` | Lowers `max_tokens` so one call cannot cost more; a prompt that alone costs more is refused (413 `price_cap`) |
+| `dailyMaxUsd`, `dailyMax` | USD and calls per UTC day, counted from the request log (so kept across a restart); then 429 `quota_exhausted` until midnight UTC. They bind every call, direct ones too; `lanes.members.<name>.dailyCap` binds only pool traffic |
+| `defaultMaxTokens`, `effort` | Anthropic: `max_tokens` when the request has none (default 8192); `output_config.effort` when the request has no `reasoning_effort` |
+| `dropParams` | OpenAI: request fields removed (e.g. `temperature`, `top_p`, which current reasoning models refuse) |
+
+Keys. Put them in an env file readable only by you, then make the running proxy read it:
+
+```sh
+mkdir -p ~/.config/pworker && touch ~/.config/pworker/api.env && chmod 600 ~/.config/pworker/api.env
+# edit the file: one line per key, e.g.
+#   ANTHROPIC_API_KEY=...
+#   OPENAI_API_KEY=...
+#   ANTHROPIC_WORKSPACE_ID=...   (only for a key that is not scoped to one workspace)
+pworker reload        # the summary says "key found"; it never prints a key
+```
+
+A provider without its key is off: nothing is sent, a direct call gets 401 `no_key`, `/health` shows `off: "no key"`,
+and a pool skips it (`not used (no key (ANTHROPIC_API_KEY))`). A missing key is also looked for again at a direct call
+(at most every 10 s). A key is never written anywhere: the client's `Authorization` is never sent to the provider, and
+known keys are redacted from every logged error.
+
+Checking a key without a paid call: `GET /u/<provider>/v1/models?check=1` asks the provider for its model list (free)
+with the provider's headers and answers `{ok, status, models, model, listed}` (`listed`: the configured model is in the list).
+
+The Anthropic translation (OpenAI chat request to `POST /v1/messages` and back):
+
+| OpenAI request | Messages request |
+| --- | --- |
+| `system` and `developer` messages | top-level `system`, joined |
+| `user` and `assistant` turns | `messages`; consecutive turns of one role merged; a leading assistant turn gets a placeholder user turn before it; a trailing assistant turn (a prefill, which current models refuse) is dropped |
+| `max_completion_tokens`, `max_tokens` | `max_tokens` (required; else `defaultMaxTokens`) |
+| `stop` | `stop_sequences` (whitespace-only ones dropped) |
+| `reasoning_effort` | `output_config.effort` |
+| `temperature`, `top_p`, `top_k`, `response_format` and other fields | dropped; `thinking` is never sent |
+| text and `image_url` parts | text and image blocks |
+| `tools`, `tool` messages | refused (400) |
+| headers | `x-api-key` (not Bearer), `anthropic-version: 2023-06-01`, `anthropic-workspace-id` when configured |
+
+| Messages answer | OpenAI answer |
+| --- | --- |
+| `text` blocks | `choices[0].message.content`, joined; `thinking` blocks left out |
+| `stop_reason` | `finish_reason`: `end_turn`, `stop_sequence` -> `stop`; `max_tokens` -> `length`; `refusal` -> `content_filter` (with `x_anthropic.stop_details`) |
+| `usage` | `prompt_tokens` = input + cache read + cache write tokens, `completion_tokens` = output tokens, `prompt_tokens_details.cached_tokens`, `cost` |
+| 429, 529 (overloaded) | 429 with the provider's `retry-after` (529: 30 s when it names none): the engine pauses, the pool moves on |
+| 401 | 401 `auth_failed` ("the API key was refused"): a pool switches the engine off for `health.authCooldownMs` |
+| other errors | their status and message |
+
+A request with `stream: true` is asked without streaming and answered as one SSE event with the whole answer, the
+finish, the usage, then `[DONE]`. A request in Anthropic format (`/u/<provider>/v1/messages`) passes through unchanged
+(streaming included), with the provider's key and headers. `neverModels` binds these providers too (403 `model_forbidden`).
+
+```json
+"anthropic-haiku": { "api": "anthropic", "model": "claude-haiku-5-5", "envFile": "~/.config/pworker/api.env", "keyVar": "ANTHROPIC_API_KEY",
+  "price": { "inputPerM": 0.1, "cachedPerM": 0.01, "cacheWritePerM": 0.125, "outputPerM": 0.5 }, "maxPricePerCall": 0.2, "dailyMaxUsd": 2,
+  "limits": { "maxConcurrent": 4 }, "retry": { "max": 0, "max5xx": 0 }, "timeoutMs": 300000 }
+```
+
 ## Routes: a purpose served by a pool
 
 `routes` in the priorities file (else in the configuration) maps purpose patterns (header `x-pworker-purpose`) to a pool,
