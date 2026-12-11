@@ -267,6 +267,17 @@ test('openai api: Bearer key (never the client token), max_tokens as max_complet
   } finally { await t2.close(); }
 });
 
+test('openai api: the provider effort is sent as reasoning_effort unless the request names one', async () => {
+  const t = await setup({ env: { OPENAI_API_KEY: OKEY }, providers: { openai: { api: 'openai', keyVar: 'OPENAI_API_KEY', model: 'gpt-test', effort: 'low', retry: { max: 0, max5xx: 0 } } },
+    stub: (req, res) => send(res, 200, { id: 'c1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) });
+  try {
+    await t.post('/u/openai/v1/chat/completions', { model: 'judge', messages: [{ role: 'user', content: 'Q' }] });
+    assert.equal(t.seen[0].body.reasoning_effort, 'low');
+    await t.post('/u/openai/v1/chat/completions', { model: 'judge', reasoning_effort: 'high', messages: [{ role: 'user', content: 'Q' }] });
+    assert.equal(t.seen[1].body.reasoning_effort, 'high');
+  } finally { await t.close(); }
+});
+
 test('configuration: api defaults (endpoint, formats) and checks', () => {
   const c = normalizeConfig({ providers: { a: { api: 'anthropic', keyVar: 'K' }, o: { api: 'openai', keyVar: 'K' } } });
   assert.equal(c.upstreams.a.baseUrl, 'https://api.anthropic.com');
