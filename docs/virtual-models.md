@@ -145,6 +145,17 @@ mock server, never a real API): `test/api-upstream.test.mjs`.
 | `defaultMaxTokens`, `effort` | Anthropic: `max_tokens` when the request has none (default 8192); `output_config.effort` when the request has no `reasoning_effort` |
 | `dropParams` | OpenAI: request fields removed (e.g. `temperature`, `top_p`, which current reasoning models refuse) |
 
+To change an authorized daily limit, update the provider setting and run `pworker reload`. A queued
+capacity retry checks today's recorded spend against the updated limits. A lower or still exhausted
+limit continues to block spending. A real provider's `Retry-After` still applies. See
+[local cap records and provider cooldowns](rate-limits.md).
+
+A running proxy needs a restart once to install this code. First check active work and allow enough
+time for in-flight calls to finish. Use the [drain procedure](#stopping-without-cutting-requests), then
+`pworker start` with the same home after the previous process has stopped. Check `pworker status` and
+[existing training job IDs](training.md) before resuming submissions. A request still waiting at the
+drain deadline can disconnect.
+
 Keys. Put them in an env file readable only by you, then make the running proxy read it:
 
 ```sh

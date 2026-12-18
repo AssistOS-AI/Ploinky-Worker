@@ -35,13 +35,24 @@ The nlpFormaliser evidence also points at provider-side capacity: run 030 was in
 ## What the proxy does now
 
 - **Count at send time, every attempt.** Records carry `t_sent`; the limiter is seeded from send times after a restart; records never sent do not count against plan limits.
-- **Full `Retry-After`, always.** Every 429 pauses the provider until its `Retry-After` (seconds or HTTP date; exponential backoff from `retry.baseMs` without one). A caller that does not wait for capacity is never resent before it: beyond `retry.maxWaitMs` it receives the 429 (or a fallback). The cooldown survives a restart.
+- **Full `Retry-After`, always.** Every provider 429 pauses the provider until its `Retry-After` (seconds or HTTP date; exponential backoff from `retry.baseMs` without one). A caller that does not wait for capacity is never resent before it: beyond `retry.maxWaitMs` it receives the 429 (or a fallback). The cooldown survives a restart.
 - **Even pacing** (`limits.pacing: "even"`): one start every `60 s / maxPerMinute` (4 seconds at 15 per minute), so a provider metering with a small burst never sees a burst. This is the default for `openference`.
 - **Safety margin and window slack**: `limits.safetyMargin` (a fraction, for example `0.1`) keeps that share of every rate free; `limits.windowSlackMs` (1500 for `openference`, 1000 for the other remote providers) widens the minute and hour windows against network jitter.
-- **Adaptive rate (AIMD)**: a 429 multiplies the effective rates and concurrency by `limits.adaptive.decrease` (default 0.7, at most once per 5 seconds, never below `min`, default 0.2). Every `cooldownMs` (default 5 minutes) without a new 429 adds `increase` (default 0.1) until the configured rates are reached again. Each 429 record carries `rate_factor` (and `rate_adapted` when it lowered the factor); the factor survives a restart. `limits.adaptive: false` turns it off; it is always off for an engine paced by an account rate (`lanes.members.<name>.rate`, see cli-upstreams.md), whose lanes stay fixed.
-- **Under-limit evidence**: each 429 record carries `under_limit` (whether our own sending was within every configured rate when it came), `sent_60s` and `sent_1s`.
+- **Adaptive rate (AIMD)**: a 429 multiplies the effective rates and concurrency by `limits.adaptive.decrease` (default 0.7, at most once per 5 seconds, never below `min`, default 0.2). Every `cooldownMs` (default 5 minutes) without a new 429 adds `increase` (default 0.1) until the configured rates are reached again. Each provider 429 record carries `rate_factor` (and `rate_adapted` when it lowered the factor); the factor survives a restart. `limits.adaptive: false` turns it off; it is always off for an engine paced by an account rate (`lanes.members.<name>.rate`, see cli-upstreams.md), whose lanes stay fixed.
+- **Under-limit evidence**: each provider 429 record carries `under_limit` (whether our own sending was within every configured rate when it came), `sent_60s` and `sent_1s`.
 - **Held slots after an abort**: an attempt aborted after it was sent (client gone, duration cap) keeps its concurrency slot for `limits.abortHoldMs` (30 seconds for `openference`, 15 for the other remote providers) and is logged with status 499.
 - **One proxy per home**, as described above.
+
+A local API spending cap returns HTTP 429 with `quota_exhausted` and an estimated `Retry-After` until UTC midnight.
+The adapter marks that response privately in memory. Its request log entry carries `not_sent: true` and
+`local_daily_cap` set to `dailyMax` or `dailyMaxUsd`. It uses no provider start or plan credit, does not
+change the adaptive rate or disable a pool member, and records no provider cooldown. Provider refusals
+carry `local_daily_cap: false`, even when a remote response copies a local error message.
+
+When restoring older logs, Ploinky Workers identifies a local cap only for a configured API provider and
+an exact match of the original error envelope, provider name, sole retry header and UTC reset timing.
+The correction applies in memory. The original logs, successful calls, costs and independent provider
+cooldowns are preserved. Ambiguous refusals keep their cooldown.
 
 Limits are per provider. A provider that limits per model (or a key shared with other tools) still lowers the adaptive rate of the whole provider; split such models into separate provider entries with their own limits if needed.
 

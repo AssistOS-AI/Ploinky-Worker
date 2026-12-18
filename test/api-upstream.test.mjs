@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createProxy } from '../lib/core.mjs';
-import { toAnthropic, fromAnthropic, priceUsage, DEFAULT_MAX_TOKENS } from '../lib/api-upstream.mjs';
+import { toAnthropic, fromAnthropic, priceUsage, DEFAULT_MAX_TOKENS, legacyDailyCap } from '../lib/api-upstream.mjs';
 import { validateConfig } from '../lib/reload.mjs';
 import { normalizeConfig } from '../lib/core.mjs';
 
@@ -37,7 +37,7 @@ async function setup({ stub, providers, env = {}, extra = {} }) {
   const close = async () => { p.server.close(); p.server.closeAllConnections?.(); mock.close(); mock.closeAllConnections?.(); p.lanes()?.close(); for (const d of [dataDir, dataDir + '-cache', dataDir + '-audit']) rmSync(d, { recursive: true, force: true }); };
   // every file the proxy wrote (request log, audit, cache, lanes state)
   const written = () => [dataDir, dataDir + '-cache', dataDir + '-audit'].filter(existsSync).flatMap(function walk(d) { return readdirSync(d).flatMap((f) => { const x = join(d, f); return statSync(x).isDirectory() ? walk(x) : [readFileSync(x, 'utf8')]; }); }).join('\n');
-  return { p, url, post, seen, close, written, dataDir };
+  return { p, url, post, seen, close, written, dataDir, config };
 }
 const anth = (extra = {}) => ({ api: 'anthropic', keyVar: 'ANTHROPIC_API_KEY', model: 'claude-haiku-5-5', price: { inputPerM: 0.1, outputPerM: 0.5, cachedPerM: 0.01 }, retry: { max: 0, max5xx: 0 }, ...extra });
 
@@ -225,7 +225,7 @@ test('spending: maxPricePerCall lowers max_tokens and refuses a prompt that alon
     assert.equal(e.type, 'quota_exhausted'); assert.match(e.message, /daily spending cap of \$3/);
     assert.ok(Number(r.headers.get('retry-after')) >= 60);
     assert.equal(t.seen.length, 1);
-    t.p.limiters.sonnet.pausedUntil = 0;
+    assert.equal(t.p.limiters.sonnet.pausedUntil, 0);
     r = await t.post('/u/sonnet/v1/chat/completions', { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'Q' }] });
     assert.ok([403, 429].includes(r.status));
   } finally { await t.close(); }
@@ -339,5 +339,113 @@ test('model check of an openai provider: Bearer key, a refused key reported with
     const r = await fetch(t.url + '/u/openai/v1/models?check=1');
     c = await r.json();
     assert.equal(r.status, 502); assert.equal(c.status, 401); assert.match(c.error, /Incorrect API key/);
+  } finally { await t.close(); }
+});
+
+const ask = { model: 'x', messages: [{ role: 'user', content: 'Q' }] };
+const path = '/u/sonnet/v1/chat/completions';
+const capConfig = (t, more) => ({ ...t.config, providers: { ...t.config.providers, sonnet: { ...t.config.providers.sonnet, ...more } } });
+function restored(t, more = {}) {
+  const p = createProxy({ config: capConfig(t, more), dataDir: t.dataDir, env: { PWORKER_HOME: t.dataDir, ANTHROPIC_API_KEY: KEY } });
+  const l = p.limiters.sonnet;
+  p.server.close(); p.lanes()?.close();
+  return l;
+}
+
+test('dailyMaxUsd: a local refusal is unsent, a raised limit wakes the waiter and prior spend stays counted', { timeout: 5000 }, async () => {
+  const t = await setup({ providers: { sonnet: anth({ dailyMaxUsd: 10, price: { inputPerM: 10, outputPerM: 0 } }) },
+    env: { ANTHROPIC_API_KEY: KEY }, stub: (req, res) => send(res, 200, { ...ANSWER, usage: { input_tokens: 1_000_000, output_tokens: 0 } }) });
+  try {
+    assert.equal((await t.post(path, ask)).status, 200);
+    assert.equal((await t.post(path, ask)).status, 429);
+    const l = t.p.limiters.sonnet;
+    const row = t.p.monitor.records.at(-1);
+    assert.equal(row.local_daily_cap, 'dailyMaxUsd');
+    assert.equal(row.not_sent, true);
+    for (const key of ['deferred_until', 'rate_factor', 't_sent', 'under_limit']) assert.equal(row[key], undefined);
+    assert.equal(l.pausedUntil, 0); assert.equal(l.factor, 1); assert.equal(l.starts.length, 1);
+    const cold = restored(t, { dailyMaxUsd: 100 });
+    assert.equal(cold.pausedUntil, 0); assert.equal(cold.factor, 1); assert.equal(cold.starts.length, 1);
+    const pending = t.post(path, ask, { 'x-pworker-wait-for-capacity': '1' });
+    for (let i = 0; i < 100 && !l.depth; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(l.depth, 1);
+    assert.equal(t.seen.length, 1);
+    assert.equal(t.p.reload(capConfig(t, { dailyMaxUsd: 20 })).ok, true);
+    assert.equal((await pending).status, 200);
+    assert.equal((await t.post(path, ask)).status, 429);
+    assert.equal(t.seen.length, 2);
+    assert.equal(l.starts.length, 2);
+  } finally { await t.close(); }
+});
+
+test('dailyMax: pool refusal leaves the lane enabled and reload permits one more call', { timeout: 5000 }, async () => {
+  const t = await setup({ providers: { sonnet: anth({ dailyMax: 1 }), judge: { kind: 'pool', mode: 'first', members: ['sonnet'], onAllDown: 'fail' } },
+    extra: { lanes: { timers: false } }, env: { ANTHROPIC_API_KEY: KEY }, stub: (req, res) => send(res, 200, ANSWER) });
+  const query = () => t.post('/v1/chat/completions', { ...ask, model: 'judge' });
+  try {
+    assert.equal((await t.post(path, ask)).status, 200);
+    assert.ok(!(await query()).ok);
+    assert.equal(t.p.monitor.records.findLast((r) => r.status === 429).local_daily_cap, 'dailyMax');
+    const lane = t.p.lanes().get('sonnet');
+    assert.equal(lane.enabled, true);
+    assert.equal(lane.rateLimited, 0);
+    assert.equal(t.seen.length, 1);
+    assert.equal(t.p.reload(capConfig(t, { dailyMax: 2 })).ok, true);
+    assert.equal((await query()).status, 200);
+    assert.equal(t.seen.length, 2);
+    assert.ok(!(await query()).ok);
+    assert.equal(t.seen.length, 2);
+  } finally { await t.close(); }
+});
+
+const envelope = (name) => ({ error: { type: 'quota_exhausted', message: name + ': its daily spending cap of $10 is used up ($10.0067 spent today, dailyMaxUsd)' } });
+function oldDailyCap(name, time) {
+  const retry = Math.max(60, Math.ceil((86400_000 - time % 86400_000) / 1000));
+  return { upstream: name, status: 429, t_sent: time, t: time, error: JSON.stringify(envelope(name)), rate_headers: { 'retry-after': String(retry) },
+    deferred_until: time + retry * 1000, rate_factor: 0.7 };
+}
+
+test('legacy cap migration requires the exact local error with matching upstream, headers and midnight reset', () => {
+  const r = oldDailyCap('anthropic-opus', 1797638400656 - 43329000);
+  assert.equal(legacyDailyCap(r), 'dailyMaxUsd');
+  assert.equal(legacyDailyCap({ ...r, error: JSON.stringify({ error: { type: 'quota_exhausted', message: 'anthropic-opus: its daily cap of 42 calls is used up (dailyMax)' } }) }), 'dailyMax');
+  for (const change of [{ local_daily_cap: false }, { upstream: 'other' }, { deferred_until: r.deferred_until + 10000 },
+    { error: r.error.replace('quota_exhausted', 'rate_limited') }, { error: JSON.stringify({ ...envelope(r.upstream), extra: 1 }) },
+    { rate_headers: { ...r.rate_headers, 'x-request-id': 'real' } }, { error: envelope(r.upstream).error.message }]) {
+    assert.equal(legacyDailyCap({ ...r, ...change }), undefined);
+  }
+});
+
+test('restart ignores an old synthetic pause and factor, retaining an earlier real provider 429 unchanged', async () => {
+  const t = await setup({ providers: { sonnet: anth({ dailyMaxUsd: 100 }) }, env: { ANTHROPIC_API_KEY: KEY }, stub: () => assert.fail('no upstream call') });
+  try {
+    const now = Date.now();
+    const old = oldDailyCap('sonnet', now);
+    t.p.monitor.log(old);
+    const l = restored(t);
+    assert.equal(l.pausedUntil, 0); assert.equal(l.factor, 1); assert.equal(l.starts.length, 0);
+    const remote = { ...old, t: now - 1000, t_sent: now - 1000, rate_factor: 0.45, deferred_until: now + 29000, rate_headers: { 'retry-after': '30' }, error: 'Too many requests' };
+    t.p.monitor.log(remote); t.p.monitor.log(old);
+    const before = t.written();
+    const mixed = restored(t);
+    assert.equal(mixed.pausedUntil, remote.deferred_until); assert.equal(mixed.factor, 0.45); assert.equal(mixed.starts.length, 1);
+    assert.equal(t.written(), before);
+  } finally { await t.close(); }
+});
+
+test('a real provider 429 copying the local error and retry-after survives a cap increase and restart', async () => {
+  const t = await setup({ providers: { sonnet: anth({ dailyMaxUsd: 10 }) }, env: { ANTHROPIC_API_KEY: KEY },
+    stub: (req, res) => send(res, 429, envelope('sonnet'), oldDailyCap('sonnet', Date.now()).rate_headers) });
+  try {
+    const r = await t.post('/u/sonnet/v1/messages', ask);
+    assert.equal(r.status, 429);
+    const row = t.p.monitor.records.at(-1);
+    assert.equal(row.local_daily_cap, false);
+    assert.ok(row.t_sent); assert.ok(row.deferred_until > Date.now());
+    assert.ok(row.rate_factor < 1);
+    assert.equal(t.p.reload(capConfig(t, { dailyMaxUsd: 100 })).ok, true);
+    for (const l of [t.p.limiters.sonnet, restored(t, { dailyMaxUsd: 100 })]) {
+      assert.equal(l.pausedUntil, row.deferred_until); assert.equal(l.factor, row.rate_factor); assert.equal(l.starts.length, 1);
+    }
   } finally { await t.close(); }
 });
