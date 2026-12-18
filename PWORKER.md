@@ -424,6 +424,8 @@ continues the window from its record.
 
 ### GPU scheduler
 
+For training use a declared GPU job and follow [Running and recovering training jobs](docs/training.md). It includes the launcher contract, a preflight, progress and output checks, and a power loss checklist.
+
 `scheduler` (with a `gpuWindow`) decides every `tickMs` (15 s) what runs on the GPU. Every decision is written to
 `<home>/control/decisions.jsonl`, with the rule that fired.
 
@@ -434,8 +436,7 @@ A GPU job is a chain of steps. Each step has:
 - a memory need: the declared one, or the larger peak learned from earlier runs;
 - a progress pattern, a stall timeout and a priority.
 
-Steps run detached, with their output and exit code in files, so a restarted proxy adopts a running step and
-continues the chain.
+Steps run detached. After a proxy restart the scheduler adopts a live step, checks a recorded exit, or queues a missing process again. The training command itself must restore its optimizer and its position in the data. A truncated exit file fails the step.
 
 | Rule | Fires when, and does |
 | --- | --- |
@@ -450,6 +451,7 @@ continues the chain.
 | `concurrency.calibrate` | A big workload (at least `calibrate.minQueued`, 24, requests queued) and a learned table that knows fewer than `minKnownLevels` (2) levels, and no calibration in `everyHours` (24): hold each level of `calibrate.levels` (16, 12, 8; cut to the server's slots and at least `calibrate.minLevel`, 4) for `minutesPerLevel` (2) minutes, after `settleTicks` for running requests above the level to end (nothing is cancelled). Each level's output tokens/s, per-request tokens/s, prompt tokens/s and requests per minute per purpose are logged and stored in the table as known; then the lowest level within `downTolerance` of the best output is kept. Work of priority >= `latencyCutFrom` waiting while a level below the starting one is held, demand falling below the level, a GPU window, memory pressure or a counter reset end it early and restore the level. |
 | `capacity.reset` / `capacity.restore` | The server's slots, context per slot or model changed: the learned table starts empty. At the first measurement after a start: the level is set to the best known one. |
 | `admit.disk` | Nothing starts while disk free < `disk.minFreeGiB`. |
+| `admit.exclusive` | Wait for shared jobs to finish. After draining, sample memory and disk again. Missing readings or insufficient headroom defer the launch. The window closes and the retry delay applies. |
 | `admit.shared` / `admit.cpu` | Start when MemAvailable − need ≥ `memory.marginGiB` (shared: and no exclusive step runs). Shared steps get `sharedEnv` (their own GPU lock). |
 | `window.outranks` / `window.idle` | Open a GPU window for an exclusive step: when it outranks the pending LLM work (proxy queue, running jobs, and direct clients' busy slots counted at `window.directPriority`), or when the LLM work was idle for `window.idleMinutes`. Never beside a foreign GPU lock holder; after a given-up window, wait `retryAfterMs`. |
 | `qwen.parallel` | The server's `--parallel` for its next start in a window: up when requests were often deferred, down after a memory ladder. |
