@@ -193,3 +193,17 @@ test('GPU window: a server restarted in the middle of a window starts the model 
     assert.equal((await client.control.job(job.id)).state, 'running');
   } finally { if (again) await again.close(); await t.srv.close(); for (const d of [t.root, t.tools]) fs.rmSync(d, { recursive: true, force: true }); }
 });
+
+test('neverStartModels keeps an offline server offline when returning the GPU', async () => {
+  const t = await windowFixture();
+  try {
+    fs.unlinkSync(t.flag);
+    await t.client.control.openGpuWindow({ reason: 'offline training', run: 'true', cwd: t.root });
+    await t.server.gpuWindow.wait();
+    const st = (await t.client.control.gpuWindow()).current;
+    assert.equal(st.state, 'done');
+    assert.equal(st.restoreServer, false);
+    assert.deepEqual(t.lines(), ['stop', 'gpu-run bash -c true']);
+    assert.equal(fs.existsSync(t.flag), false);
+  } finally { await t.close(); }
+});

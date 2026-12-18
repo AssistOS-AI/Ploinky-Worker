@@ -611,3 +611,76 @@ test('concurrency.calibrate: urgent work waiting while a lower level is held end
   const sim2 = simulate(r2, (L) => 20 * L);
   try { await sim2.ticks(30); assert.ok(!capRules(r2).some((d) => d.rule === 'concurrency.calibrate')); await sim2.end(); } finally { r2.close(); }
 });
+
+test('exclusive admission checks fresh resources after draining and retries without spawning', async () => {
+  for (const sample of [{ memAvailableGiB: 55 }, { memAvailableGiB: null }, { diskFreeGiB: 29 }, { diskFreeGiB: null }]) {
+    const r = rig({ config: { window: { retryAfterMs: 30_000 } } });
+    try {
+      r.m.slots.busy = 0;
+      const open = r.win.open.bind(r.win);
+      r.win.open = (options) => { Object.assign(r.m, sample); return open(options); };
+      const job = r.s.submit({ name: 'need-space', mode: 'exclusive', memGiB: 40, command: 'touch launched', cwd: r.home });
+      await r.ticks();
+      await r.win.wait();
+      assert.equal(job.state, 'queued');
+      assert.equal(job.runs[0], null);
+      assert.equal(fs.existsSync(path.join(r.home, 'launched')), false);
+      assert.ok(r.rules().includes('admit.exclusive'));
+      Object.assign(r.m, { memAvailableGiB: 56, diskFreeGiB: 30 });
+      r.win.open = open;
+      await r.ticks();
+      assert.equal(r.win.opened.length, 1);
+      await r.ticks();
+      await r.win.wait();
+      assert.equal(job.state, 'done');
+      assert.equal(job.runs[0].memBaseGiB, 56);
+    } finally { r.close(); }
+  }
+});
+
+test('exclusive drain tolerates another tick and a cancellation prevents launch', async () => {
+  const r = rig();
+  try {
+    r.m.slots.busy = 0;
+    let launch;
+    r.win.open = (o) => { r.win.isOpen = true; launch = o.runFn; return { id: 'pending' }; };
+    const j = r.s.submit({ name: 'cancel-before-start', mode: 'exclusive', command: 'touch launched', cwd: r.home });
+    await r.ticks(2);
+    assert.equal(j.state, 'running');
+    r.s.cancel(j.id);
+    await launch({ record() {} });
+    assert.equal(j.state, 'cancelled');
+    assert.equal(j.runs[0], null);
+  } finally { r.close(); }
+});
+
+test('one memory reading cannot admit two full-size jobs or a shared and exclusive pair', async () => {
+  const r = rig();
+  try {
+    const opts = { mode: 'shared', memGiB: 40, command: 'sleep 0.1', cwd: r.home };
+    const first = r.s.submit({ ...opts, name: 'first', priority: 90 });
+    const second = r.s.submit({ ...opts, name: 'second', priority: 80 });
+    const third = r.s.submit({ ...opts, name: 'third', mode: 'exclusive' });
+    await r.ticks();
+    assert.equal(first.state, 'running');
+    assert.equal(second.state, 'queued');
+    assert.equal(third.state, 'queued');
+    assert.match(third.why, /shared/);
+    r.s.cancel(second.id);
+    r.s.cancel(third.id);
+    await r.waitState(first.id, ['done']);
+  } finally { r.close(); }
+});
+
+test('a truncated exit file after restart cannot make a step successful', () => {
+  const r = rig();
+  try {
+    const j = r.s.submit({ name: 'crash', mode: 'cpu', command: 'true', cwd: r.home });
+    const exitFile = path.join(r.home, 'crash.exit');
+    fs.writeFileSync(exitFile, '');
+    j.state = 'running';
+    j.runs[0] = { exitFile };
+    r.s.recover();
+    assert.equal(j.state, 'failed');
+  } finally { r.close(); }
+});
